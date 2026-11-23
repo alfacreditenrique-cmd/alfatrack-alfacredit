@@ -981,6 +981,32 @@ form[data-estado="desembolsado"] .only-desembolsado, form[data-estado="descartad
 }
 .period-range-box label { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
 
+/* branch filter bar & bottleneck alert strip */
+.branch-bar { margin-top: -4px; }
+.branch-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.branch-chips .chip { padding: 5px 10px; font-size: .78rem; }
+.bottleneck-strip {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--r);
+  margin: 0 0 12px;
+  font-size: .82rem;
+  border: 1px solid var(--line);
+}
+.bottleneck-strip.is-hot { background: #FEF2F2; border-color: #FECACA; color: #991B1B; }
+.bottleneck-strip.is-ok { background: #ECFDF5; border-color: #A7F3D0; color: #065F46; }
+[data-theme="dark"] .bottleneck-strip.is-hot { background: rgba(239, 68, 68, .16); border-color: rgba(239, 68, 68, .38); color: #FCA5A5; }
+[data-theme="dark"] .bottleneck-strip.is-ok { background: rgba(16, 185, 129, .14); border-color: rgba(16, 185, 129, .32); color: #6EE7B7; }
+
 .kpi-sub {
   display: block;
   margin-top: 4px;

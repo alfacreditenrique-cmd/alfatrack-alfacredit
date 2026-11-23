@@ -198,6 +198,7 @@ function scopeStateForUser(state, actor) {
     version: state.version,
     officialPromotersV2: state.officialPromotersV2,
     realRosterV4: state.realRosterV4,
+    supervisorsV5: state.supervisorsV5,
     _scoped: true,
     config: state.config,
     usuarios: state.usuarios.map((u) => sanitizeUser(u, false)),

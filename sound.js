@@ -101,6 +101,7 @@
     callcenter: ['new_queue', 'call_saved', 'error'],
     gerente: ['pescado_branch', 'desembolsado', 'error'],
     gestor: ['assigned_support', 'desembolsado', 'error'],
+    supervisor: ['admin_ok', 'notify', 'error'],
     admin: ['admin_ok', 'admin_warn', 'new_queue', 'error'],
   };
 

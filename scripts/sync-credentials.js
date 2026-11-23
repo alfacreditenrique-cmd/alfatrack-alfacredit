@@ -10,6 +10,7 @@ async function main() {
 
   const pad = (str, len) => String(str || '').padEnd(len, ' ');
   const admins = s.usuarios.filter((u) => u.rol === 'admin');
+  const sups = s.usuarios.filter((u) => u.rol === 'supervisor');
   const ccs = s.usuarios.filter((u) => u.rol === 'callcenter');
   const gers = s.usuarios.filter((u) => u.rol === 'gerente');
   const pros = s.usuarios.filter((u) => u.rol === 'promotor');
@@ -39,10 +40,11 @@ async function main() {
   };
 
   sectionTxt('1. ADMINISTRADOR GENERAL (CONTROL TOTAL Y GESTOR DE BASE DE DATOS)', admins, true);
-  sectionTxt('2. AGENTES DE CALL CENTER', ccs, true);
-  sectionTxt('3. GERENTES DE SUCURSAL', gers, true);
-  sectionTxt('4. PROMOTORES DE CRÉDITO', pros, false);
-  sectionTxt('5. OFICIALES / GESTORES DE CRÉDITO', gess, false);
+  sectionTxt('2. SUPERVISORES GENERALES (TODAS LAS SUCURSALES · SOLO MÉTRICAS Y PROSPECTOS)', sups, false);
+  sectionTxt('3. AGENTES DE CALL CENTER', ccs, true);
+  sectionTxt('4. GERENTES DE SUCURSAL', gers, true);
+  sectionTxt('5. PROMOTORES DE CRÉDITO', pros, false);
+  sectionTxt('6. OFICIALES / GESTORES DE CRÉDITO', gess, false);
 
   const root = path.resolve(__dirname, '..');
   fs.writeFileSync(path.join(root, 'CREDENCIALES_ALFATRACK.txt'), txt, 'utf8');
@@ -71,16 +73,23 @@ async function main() {
   };
 
   sectionMd('👑 Administrador General', admins, true);
+  sectionMd('👁️ Supervisores Generales (Todas las Sucursales · Solo Métricas y Prospectos)', sups, false);
   sectionMd('📞 Agentes de Call Center', ccs, true);
   sectionMd('🏢 Gerentes de Sucursal', gers, true);
   sectionMd('🏃 Promotores de Crédito', pros, false);
   sectionMd('📋 Oficiales / Gestores de Crédito', gess, false);
   fs.writeFileSync(path.join(root, 'CREDENCIALES_USUARIOS.md'), md, 'utf8');
 
-  // Sync updated state to Turso Cloud SQLite and local store
-  const rst = await DB.resetState();
+  // Non-destructive sync by default (upgrades existing DB via supervisorsV5 without wiping prospects); pass --reset to seed fresh
+  const doReset = process.argv.includes('--reset');
+  const out = doReset ? await DB.resetState() : await DB.getState();
   const stats = await DB.getDbStats();
-  console.log('CREDENCIALES_ALFATRACK.txt generated. Turso synced:', rst.tursoSynced, 'Connected:', stats.tursoConnected, 'Users:', rst.state.usuarios.length);
+  console.log(
+    'CREDENCIALES_ALFATRACK.txt generated.',
+    doReset ? `Reset synced: ${out.tursoSynced}` : `Source: ${out.source}`,
+    'Connected:', stats.tursoConnected,
+    'Users:', out.state.usuarios.length
+  );
 }
 
 main().catch((e) => {

@@ -93,7 +93,7 @@ test('POST /api/auth/login signs HMAC-SHA256 tokens and scopes state strictly by
   assert.ok(okAdmin.data.token.startsWith('at_tok_'));
   assert.ok(okAdmin.data.token.includes('.'), 'token must carry HMAC signature segment');
   assert.strictEqual(okAdmin.data.usuario.rol, 'admin');
-  assert.strictEqual(okAdmin.data.state.usuarios.length, 79);
+  assert.strictEqual(okAdmin.data.state.usuarios.length, 81);
 
   // Non-admin promoter receives role-scoped state: NO passwords, NO other promoters' prospects, NO audit log
   const okPro = await api('/api/auth/login', { body: { username: 'claudia.suazo', password: 'claudia123' } });
@@ -215,7 +215,7 @@ test('Database manager API: strict auth + admin-only enforcement, real SQL error
 
   const stats = await api('/api/db/stats', { token: admin.token });
   assert.strictEqual(stats.status, 200);
-  assert.ok(stats.data.tables.some((t) => t.name === 'alfatrack_usuarios' && t.rows === 79));
+  assert.ok(stats.data.tables.some((t) => t.name === 'alfatrack_usuarios' && t.rows === 81));
 
   const tbl = await api('/api/db/table?name=alfatrack_usuarios&limit=10', { token: admin.token });
   assert.strictEqual(tbl.status, 200);
@@ -282,7 +282,8 @@ test('upgradeState migrates legacy roster to realRosterV3 once and preserves sub
     ],
   });
   assert.strictEqual(legacy.realRosterV4, true);
-  assert.strictEqual(legacy.usuarios.length, 79);
+  assert.strictEqual(legacy.supervisorsV5, true);
+  assert.strictEqual(legacy.usuarios.length, 81);
   assert.strictEqual(legacy.usuarios.find((u) => u.username === 'karla.mendoza'), undefined, 'old demo user removed');
   const adm = legacy.usuarios.find((u) => u.id === 'u-admin');
   assert.strictEqual(adm.password, 'customAdminPassword123', 'preserves custom password during migration');
@@ -777,4 +778,87 @@ test('resilience under load: 10 concurrent simultaneous logins all succeed 200 O
     body: JSON.stringify({ username: 'admin', password: huge }),
   });
   assert.strictEqual(res413.status, 413);
+});
+
+test('Supervisor General API (Yesser & Bayardo): sees all branches without secrets/audit and is strictly blocked from admin/DB/user/mutation endpoints', async () => {
+  const admin = await login('admin', 'admin123');
+  const yesser = await login('yesser.garcia', 'yesser123');
+  const bayardo = await login('bayardo.betanco', 'bayardo123');
+
+  assert.strictEqual(yesser.usuario.rol, 'supervisor');
+  assert.strictEqual(yesser.usuario.nombre, 'Yesser Iván García González');
+  assert.strictEqual(bayardo.usuario.rol, 'supervisor');
+  assert.strictEqual(bayardo.usuario.nombre, 'Bayardo Francisco Betanco Morales');
+
+  // Scoped state: ALL prospects from ALL branches visible, ZERO passwords/hashes, ZERO audit log
+  assert.strictEqual(yesser.state._scoped, true);
+  assert.strictEqual(yesser.usuario.password, undefined);
+  assert.strictEqual(yesser.usuario.passwordHash, undefined);
+  assert.ok(yesser.state.usuarios.every((u) => u.password === undefined && u.passwordHash === undefined), 'no user passwords leaked to supervisor');
+  assert.strictEqual(yesser.state.auditoria.length, 0, 'supervisor must not receive global security audit log');
+  assert.strictEqual(yesser.state.prospectos.length, admin.state.prospectos.length, 'supervisor sees all prospects across all branches');
+  const branches = new Set(yesser.state.prospectos.map((p) => p.sucursal));
+  assert.ok(branches.size >= 4, 'supervisor sees multiple branches');
+
+  // Admin / DB / Sync / Integration endpoints strictly forbidden (403)
+  assert.strictEqual((await api('/api/db/stats', { token: yesser.token })).status, 403);
+  assert.strictEqual((await api('/api/db/table?name=alfatrack_usuarios&limit=5', { token: yesser.token })).status, 403);
+  assert.strictEqual((await api('/api/db/query', { token: yesser.token, body: { sql: 'SELECT * FROM alfatrack_usuarios' } })).status, 403);
+  assert.strictEqual((await api('/api/db/backup', { token: yesser.token, body: { action: 'create', nombre: 'No' } })).status, 403);
+  assert.strictEqual((await api('/api/sync', { token: yesser.token, body: { state: { usuarios: [] } } })).status, 403);
+  assert.strictEqual((await api('/api/integrations/callcenter/status', { token: yesser.token })).status, 403);
+  assert.strictEqual((await api('/api/integrations/callcenter/ingest', { token: yesser.token, body: { nombre: 'No', telefono: '81112233', sucursal: 'Managua' } })).status, 403);
+
+  // Admin & operational /api/mutate actions strictly blocked
+  const p0 = yesser.state.prospectos[0];
+  assert.strictEqual((await api('/api/mutate', { token: yesser.token, body: { action: 'reset' } })).status, 403);
+  for (const [action, payload] of [
+    ['guardarUsuario', { nombre: 'Intruso', rol: 'admin', sucursal: 'Casa Matriz' }],
+    ['toggleUsuario', { id: 'u-pro-mga-lester' }],
+    ['guardarConfig', { config: yesser.state.config }],
+    ['adminEditarProspecto', { id: p0.id, patch: { nombre: 'Editado' } }],
+    ['cambiarEstado', { id: p0.id, estado: 'descartado', datos: { motivo: 'No contesta' } }],
+    ['crearProspecto', { nombre: 'Nuevo', telefono: '80001234', monto: 5000 }],
+    ['capturarCasoCallCenterDirecto', { nombre: 'Directo', telefono: '80001234', sucursal: 'Managua' }],
+    ['importarFilasCSV', { filas: [{ Cliente: 'Test', Telefono: '80001234', Promotor: 'Lester' }] }],
+  ]) {
+    const r = await api('/api/mutate', { token: yesser.token, body: { action, payload } });
+    assert.strictEqual(r.status, 400, `supervisor must be blocked from ${action}, got ${r.status}`);
+  }
+
+  // Allowed: agregarNota on any prospect (preserves operational SLA actualizado) & Admin creating another supervisor
+  const prevActualizado = p0.actualizado;
+  const notaRes = await api('/api/mutate', {
+    token: yesser.token,
+    body: { action: 'agregarNota', payload: { id: p0.id, texto: 'Revisión de supervisión general.' } },
+  });
+  assert.strictEqual(notaRes.status, 200);
+  assert.ok(notaRes.data.ok);
+  assert.strictEqual(notaRes.data.result.prospecto.actualizado, prevActualizado, 'supervisory note must not reset SLA timestamp');
+
+  // Admin can create a new supervisor account and that account logs in with scoped multi-branch visibility
+  const newSupRes = await api('/api/mutate', {
+    token: admin.token,
+    body: { action: 'guardarUsuario', payload: { nombre: 'Ana Supervisora Prueba', rol: 'supervisor', sucursal: 'Casa Matriz', username: 'ana.sup', password: 'sup2026' } },
+  });
+  assert.strictEqual(newSupRes.status, 200);
+  const anaSup = await login('ana.sup', 'sup2026');
+  assert.strictEqual(anaSup.usuario.rol, 'supervisor');
+  assert.strictEqual(anaSup.state._scoped, true);
+  assert.strictEqual(anaSup.state.prospectos.length, admin.state.prospectos.length);
+
+  // Local store migration: a pre-v5 79-user JSON file on disk is upgraded to 81 users and persisted without wiping prospects
+  const dbPath = process.env.ALFATRACK_DB_FILE;
+  const rawDisk = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+  rawDisk.state.usuarios = rawDisk.state.usuarios.filter((u) => u.rol !== 'supervisor');
+  delete rawDisk.state.supervisorsV5;
+  const diskProsBefore = rawDisk.state.prospectos.length;
+  fs.writeFileSync(dbPath, JSON.stringify(rawDisk), 'utf8');
+  const migratedState = await DB.getState();
+  assert.strictEqual(migratedState.state.supervisorsV5, true);
+  assert.strictEqual(migratedState.state.usuarios.length, 81);
+  assert.strictEqual(migratedState.state.prospectos.length, diskProsBefore);
+  const afterDisk = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
+  assert.strictEqual(afterDisk.state.supervisorsV5, true, 'v5 migration must be persisted to local store on disk');
+  assert.strictEqual(afterDisk.state.usuarios.length, 81);
 });

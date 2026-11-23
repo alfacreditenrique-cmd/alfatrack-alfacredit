@@ -7,15 +7,18 @@ const U = (s, id) => s.usuarios.find((u) => u.id === id);
 const P = (s, nombre) => s.prospectos.find((p) => p.nombre === nombre);
 const datos = (o) => Object.assign({ nombre: 'Cliente Prueba', telefono: '8000-0001', direccion: 'X', negocio: 'Pulpería', monto: 1000 }, o);
 
-test('seed: exact 79 real collaborators, >=8 prospects covering every state, all operational branches covered', () => {
+test('seed: exact 81 real collaborators (incl. 2 supervisors), >=8 prospects covering every state, all operational branches covered', () => {
   const s = fresh();
-  assert.strictEqual(s.usuarios.length, 79);
+  assert.strictEqual(s.usuarios.length, 81);
   assert.strictEqual(s.usuarios.filter((u) => u.rol === 'admin').length, 1);
+  assert.strictEqual(s.usuarios.filter((u) => u.rol === 'supervisor').length, 2);
   assert.strictEqual(s.usuarios.filter((u) => u.rol === 'callcenter').length, 3);
   assert.strictEqual(s.usuarios.filter((u) => u.rol === 'gerente').length, 8);
   assert.strictEqual(s.usuarios.filter((u) => u.rol === 'promotor').length, 13);
   assert.strictEqual(s.usuarios.filter((u) => u.rol === 'gestor').length, 54);
   assert.strictEqual(s.usuarios.find((u) => u.username === 'luis.mendez').cedula, '001-231200-1055G');
+  assert.strictEqual(s.usuarios.find((u) => u.username === 'yesser.garcia').cedula, '321-210182-0001Q');
+  assert.strictEqual(s.usuarios.find((u) => u.username === 'bayardo.betanco').cedula, '162-211185-0000X');
   assert.ok(s.prospectos.length >= 8);
   C.ESTADOS.forEach((e) => assert.ok(s.prospectos.some((p) => p.estado === e), e));
   ['Estelí', 'Managua', 'Masaya', 'León', 'Juigalpa', 'Sébaco', 'Jinotepe', 'Rivas'].forEach((suc) => {
@@ -223,7 +226,7 @@ test('adversarial edge cases: cédula length, disbursement amount, inactive gest
   assert.ok(!C.guardarConfig(s, admin, badTpl).ok);
 });
 
-test('authentication & credentials: admin/admin123 + all 79 real staff authenticate and old/removed accounts are rejected', () => {
+test('authentication & credentials: admin/admin123 + all 81 real staff authenticate and old/removed accounts are rejected', () => {
   const s = fresh();
   const usernames = new Set();
   for (const u of s.usuarios) {
@@ -247,6 +250,8 @@ test('authentication & credentials: admin/admin123 + all 79 real staff authentic
 
   // Real agents, managers, promoters, and credit officers (incl. supervisores & oficiales de desembolso as gestor) authenticate properly
   for (const [u, p, rol, suc] of [
+    ['yesser.garcia', 'yesser123', 'supervisor', 'Casa Matriz'],
+    ['bayardo.betanco', 'bayardo123', 'supervisor', 'Casa Matriz'],
     ['betsy.ruiz', 'betsy123', 'callcenter', 'Casa Matriz'],
     ['xochil.torrez', 'xochil123', 'callcenter', 'Casa Matriz'],
     ['eva.sevilla', 'eva123', 'callcenter', 'Casa Matriz'],
@@ -745,6 +750,173 @@ test('period & calendar engine: Nicaragua UTC-6 boundaries, 1st-of-month clean r
       { id: 'y2', creado: '2026-11-20T16:00:00.000Z', estado: 'nuevo', monto: 8000 },
     ], { periodo: { tipo: 'todo' }, granularidad: 'semana' });
     assert.ok(serMultiSem.items[0].etiqueta.includes('2025') && serMultiSem.items[1].etiqueta.includes('2026'));
+  } finally {
+    C.setClock(null);
+  }
+});
+
+test('supervisor role (Yesser & Bayardo): sees all branches, strictly blocked from operational/admin mutations, upgradeState v5 non-destructive migration', () => {
+  const s = fresh();
+  const yesser = s.usuarios.find((u) => u.username === 'yesser.garcia');
+  const bayardo = s.usuarios.find((u) => u.username === 'bayardo.betanco');
+  assert.ok(yesser && yesser.rol === 'supervisor' && yesser.sucursal === 'Casa Matriz');
+  assert.ok(bayardo && bayardo.rol === 'supervisor' && bayardo.sucursal === 'Casa Matriz');
+
+  // Sees ALL prospects across ALL branches
+  assert.strictEqual(C.visibles(s, yesser).length, s.prospectos.length);
+  assert.strictEqual(C.visibles(s, bayardo).length, s.prospectos.length);
+
+  // Strictly read-only on pipeline & admin actions (transiciones empty, all admin/create/edit/csv ops blocked)
+  const p = s.prospectos[0];
+  assert.deepStrictEqual(C.transiciones(yesser, p), []);
+  assert.ok(!C.cambiarEstado(s, yesser, p.id, 'gestion', { comentarios: 'test' }).ok);
+  assert.ok(!C.crearProspecto(s, yesser, datos({ telefono: '80001234' })).ok);
+  assert.ok(!C.capturarProspectoCallCenter(s, yesser, datos({ telefono: '80001234', promotorOrigenId: 'u-pro-mga-lester' })).ok);
+  assert.ok(!C.capturarCasoCallCenterDirecto(s, yesser, { nombre: 'Test', telefono: '80001234', sucursal: 'Managua' }).ok);
+  assert.ok(!C.importarFilasCSV(s, yesser, [{ Cliente: 'Test CSV', Telefono: '80001234', Promotor: 'Lester De La Rocha' }]).ok);
+  assert.ok(!C.adminEditarProspecto(s, yesser, p.id, { nombre: 'Cambio' }).ok);
+  assert.ok(!C.guardarUsuario(s, yesser, { nombre: 'Otro', rol: 'promotor', sucursal: 'Managua' }).ok);
+  assert.ok(!C.toggleUsuario(s, yesser, 'u-pro-mga-lester').ok);
+  assert.ok(!C.guardarConfig(s, yesser, s.config).ok);
+  assert.ok(!C.cambiarPassword(s, yesser, 'u-admin', '', 'hack123').ok);
+
+  // Allowed: append-only supervisory note (MUST NOT reset operational SLA p.actualizado) & own password change
+  const prevActualizado = p.actualizado;
+  assert.ok(C.agregarNota(s, yesser, p.id, 'Seguimiento desde supervisión general.').ok);
+  assert.strictEqual(p.actualizado, prevActualizado, 'supervisory note must preserve operational SLA timestamp');
+  assert.ok(!C.agregarNota(s, Object.assign({}, yesser, { activo: false }), p.id, 'Inactivo').ok, 'inactive supervisor cannot add notes');
+  assert.ok(C.cambiarPassword(s, bayardo, bayardo.id, 'bayardo123', 'bayardo2026').ok);
+  assert.ok(C.autenticar(s, 'bayardo.betanco', 'bayardo2026').ok);
+
+  // Non-destructive v5 migration from an existing 79-user realRosterV4 state preserves custom prospects & passwords
+  const legacyV4 = fresh();
+  legacyV4.usuarios = legacyV4.usuarios.filter((u) => u.rol !== 'supervisor');
+  delete legacyV4.supervisorsV5;
+  const admPrev = legacyV4.usuarios.find((u) => u.id === 'u-admin');
+  admPrev.password = 'miClaveProduccion99';
+  admPrev.passwordHash = C.hashPwd('miClaveProduccion99');
+  const prospectCountBefore = legacyV4.prospectos.length;
+  const upgraded = C.upgradeState(legacyV4);
+  assert.strictEqual(upgraded.supervisorsV5, true);
+  assert.strictEqual(upgraded.usuarios.length, 81);
+  assert.ok(upgraded.usuarios.some((u) => u.username === 'yesser.garcia' && u.rol === 'supervisor'));
+  assert.ok(upgraded.usuarios.some((u) => u.username === 'bayardo.betanco' && u.rol === 'supervisor'));
+  assert.strictEqual(upgraded.usuarios.find((u) => u.id === 'u-admin').password, 'miClaveProduccion99');
+  assert.strictEqual(upgraded.prospectos.length, prospectCountBefore);
+});
+
+test('branch filtering in metricas() and bottleneck detection in analizarSucursales()', () => {
+  const s = fresh();
+  s.prospectos = [];
+  const proMga = U(s, 'u-pro-mga-lester');
+  const proMas = U(s, 'u-pro-mas-fanny');
+  const cc = U(s, 'u-cc-betsy');
+  const gerMas = s.usuarios.find((u) => u.rol === 'gerente' && u.sucursal === 'Masaya');
+  const gesMas = U(s, 'u-ges-mas-diego');
+
+  try {
+    // 1. Stalled carry-over lead in Managua from Oct 28 (still open in Nov)
+    C.setClock(() => new Date('2026-10-28T16:00:00.000Z'));
+    const pArr = C.crearProspecto(s, proMga, datos({ nombre: 'Arrastre Managua', telefono: '8111-1100', monto: 10000 })).prospecto;
+
+    // 2. Two stalled leads in Managua in Nov (4 days old in 'pescado' -> critical bottleneck)
+    C.setClock(() => new Date('2026-11-10T16:00:00.000Z'));
+    const pMga1 = C.crearProspecto(s, proMga, datos({ nombre: 'Estancado Mga 1', telefono: '8111-1101', monto: 15000 })).prospecto;
+    C.cambiarEstado(s, cc, pMga1.id, 'pescado', { monto: 15000, rubro: 'Pulpería', direccionVisita: 'Bolonia', comentarios: 'Listo' });
+    const pMga2 = C.crearProspecto(s, proMga, datos({ nombre: 'Estancado Mga 2', telefono: '8111-1102', monto: 20000 })).prospecto;
+    C.cambiarEstado(s, cc, pMga2.id, 'pescado', { monto: 20000, rubro: 'Taller', direccionVisita: 'Centro', comentarios: 'Listo' });
+
+    // 3. Healthy fast disbursement in Masaya in Nov (2 hours ago -> saludable)
+    C.setClock(() => new Date('2026-11-15T14:00:00.000Z'));
+    const pMas1 = C.crearProspecto(s, proMas, datos({ nombre: 'Fluido Masaya', telefono: '8111-1103', monto: 25000 })).prospecto;
+    C.cambiarEstado(s, cc, pMas1.id, 'pescado', { monto: 25000, rubro: 'Comedor', direccionVisita: 'Monimbó', comentarios: 'OK' });
+    C.cambiarEstado(s, gerMas, pMas1.id, 'seguimiento', { gestorId: gesMas.id, instrucciones: 'Cerrar' });
+    C.cambiarEstado(s, gesMas, pMas1.id, 'desembolsado', { monto: 25000 });
+
+    // Evaluate on Nov 15 at 16:00 UTC (10:00 Managua)
+    C.setClock(() => new Date('2026-11-15T16:00:00.000Z'));
+    const rNov = C.rangoPeriodo({ tipo: 'mes', mes: '2026-11' });
+
+    // metricas() scoped to Managua vs Masaya vs empty branch Estelí
+    const mMga = C.metricas(s, { periodo: rNov, sucursal: 'Managua' });
+    assert.strictEqual(mMga.sucursal, 'Managua');
+    assert.strictEqual(mMga.total, 2);
+    assert.strictEqual(mMga.desembolsados, 0);
+    assert.strictEqual(mMga.porEstado.pescado, 2);
+
+    const mMas = C.metricas(s, { periodo: rNov, sucursal: 'Masaya' });
+    assert.strictEqual(mMas.total, 1);
+    assert.strictEqual(mMas.desembolsados, 1);
+    assert.strictEqual(mMas.montoColocado, 25000);
+
+    const mEst = C.metricas(s, { periodo: rNov, sucursal: 'Estelí' });
+    assert.strictEqual(mEst.total, 0);
+    assert.strictEqual(mEst.desembolsados, 0);
+
+    // analizarSucursales() identifies Managua as critical bottleneck (2 in-period + 1 carry-over stalled = 3 total active), Masaya as saludable, Estelí as sin_actividad
+    const an = C.analizarSucursales(s, { periodo: rNov });
+    assert.strictEqual(an.totalEstancados, 2);
+    assert.strictEqual(an.totalEstancadosArrastre, 1);
+    assert.strictEqual(an.totalEstancadosActivos, 3);
+    assert.strictEqual(an.sucursalesConCuello, 1);
+    assert.strictEqual(an.sucursales[0].sucursal, 'Managua', 'critical bottleneck branch ranked first');
+    const rowMga = an.sucursales.find((x) => x.sucursal === 'Managua');
+    assert.strictEqual(rowMga.salud, 'critico');
+    assert.strictEqual(rowMga.estancados, 2);
+    assert.strictEqual(rowMga.estancadosArrastre, 1);
+    assert.strictEqual(rowMga.estancadosTotal, 3);
+    assert.strictEqual(rowMga.cuelloEtapa, 'pescado');
+    assert.ok(rowMga.maxHoras >= 120);
+    assert.strictEqual(an.casosEstancados.length, 3, 'carry-over stalled lead is visible in detail list');
+    assert.strictEqual(an.casosEstancados.find((c) => c.id === pArr.id)?.arrastre, true);
+
+    // Supervisory note on a stalled lead MUST NOT clear the bottleneck
+    const yesser = s.usuarios.find((u) => u.username === 'yesser.garcia');
+    assert.ok(C.agregarNota(s, yesser, pMga1.id, '¿Por qué sigue estancado?').ok);
+    const anAfterNote = C.analizarSucursales(s, { periodo: rNov, sucursal: 'Managua' });
+    assert.strictEqual(anAfterNote.totalEstancadosActivos, 3, 'supervisory note keeps stalled lead visible');
+
+    // 1st-of-month carry-over bottleneck: a branch with 0 Dec leads but stalled Nov leads is STILL flagged critico
+    C.setClock(() => new Date('2026-12-01T16:00:00.000Z'));
+    const rDic = C.rangoPeriodo({ tipo: 'mes', mes: '2026-12' });
+    const anDic = C.analizarSucursales(s, { periodo: rDic });
+    const rowMgaDic = anDic.sucursales.find((x) => x.sucursal === 'Managua');
+    assert.strictEqual(rowMgaDic.captados, 0);
+    assert.strictEqual(rowMgaDic.estancadosArrastre, 3);
+    assert.strictEqual(rowMgaDic.estancadosTotal, 3);
+    assert.strictEqual(rowMgaDic.salud, 'critico', '1st-of-month carry-over bottlenecks must stay flagged critical');
+    assert.strictEqual(anDic.casosEstancados.filter((c) => c.sucursal === 'Managua' && c.arrastre).length, 3);
+
+    // Custom high threshold (e.g. 1000h) does not falsely mark a non-stalled branch critical even if maxHoras >= 72
+    const anHigh = C.analizarSucursales(s, { periodo: rDic, umbralHoras: 1000 });
+    assert.strictEqual(anHigh.totalEstancadosActivos, 0);
+    assert.notStrictEqual(anHigh.sucursales.find((x) => x.sucursal === 'Managua').salud, 'critico');
+
+    // Restore Nov 15 clock for remaining assertions
+    C.setClock(() => new Date('2026-11-15T16:00:00.000Z'));
+
+    const rowMas = an.sucursales.find((x) => x.sucursal === 'Masaya');
+    assert.strictEqual(rowMas.salud, 'saludable');
+    assert.strictEqual(rowMas.estancados, 0);
+    assert.strictEqual(rowMas.desembolsado, 1);
+    assert.strictEqual(rowMas.conversion, 100);
+
+    const rowEst = an.sucursales.find((x) => x.sucursal === 'Estelí');
+    assert.strictEqual(rowEst.salud, 'sin_actividad');
+    assert.strictEqual(rowEst.captados, 0);
+
+    // Single-branch filter on analizarSucursales
+    const anMas = C.analizarSucursales(s, { periodo: rNov, sucursal: 'Masaya' });
+    assert.strictEqual(anMas.sucursales.length, 1);
+    assert.strictEqual(anMas.totalEstancados, 0);
+    assert.strictEqual(anMas.casosEstancados.length, 0);
+
+    // Empty period yields 0 bottlenecks cleanly
+    const rEmpty = C.rangoPeriodo({ tipo: 'rango', desde: '2020-01-01', hasta: '2020-01-31' });
+    const anEmpty = C.analizarSucursales(s, { periodo: rEmpty });
+    assert.strictEqual(anEmpty.totalEstancados, 0);
+    assert.strictEqual(anEmpty.casosEstancados.length, 0);
+    assert.ok(pArr.id);
   } finally {
     C.setClock(null);
   }

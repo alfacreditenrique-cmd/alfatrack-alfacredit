@@ -10,6 +10,7 @@
     callcenter: 'Call Center',
     gerente: 'Gerente de Sucursal',
     gestor: 'Oficial / Gestor de Crédito',
+    supervisor: 'Supervisor General',
     admin: 'Administrador General',
   };
   const ESTADOS = ['nuevo', 'gestion', 'pescado', 'seguimiento', 'desembolsado', 'descartado'];
@@ -357,7 +358,7 @@
     if (!actor || !p) return false;
     switch (actor.rol) {
       case 'promotor': return p.promotor_origen_id === actor.id || (Boolean(p.asignadoPromotorId) && p.asignadoPromotorId === actor.id);
-      case 'callcenter': case 'admin': return true;
+      case 'callcenter': case 'supervisor': case 'admin': return true;
       case 'gerente': return p.sucursal === actor.sucursal;
       case 'gestor': return p.gestorId === actor.id;
       default: return false;
@@ -849,6 +850,9 @@
 
   function importarFilasCSV(s, actor, filas, opts) {
     if (!actor || !actor.activo) return err('Sesión inválida.');
+    if (!['promotor', 'callcenter', 'admin'].includes(actor.rol)) {
+      return err('No tiene permiso para importar prospectos CSV.');
+    }
     opts = Object.assign({ recuperarEspeciales: true }, opts);
     if (actor.rol === 'promotor') {
       opts.promotorDefault = actor;
@@ -1050,11 +1054,13 @@
   }
 
   function agregarNota(s, actor, id, texto) {
+    if (!actor || !actor.activo) return err('Sesión inválida.');
     const p = prospecto(s, id);
     if (!p || !puedeVer(actor, p)) return err('Sin acceso a este prospecto.');
     if (!String(texto || '').trim()) return err('La nota está vacía.');
     log(p, actor, 'Nota agregada', String(texto).trim());
-    p.actualizado = now();
+    // Supervisory notes are observational and must not reset the operational SLA / bottleneck clock
+    if (actor.rol !== 'supervisor') p.actualizado = now();
     return { ok: true, prospecto: p };
   }
 
@@ -1670,7 +1676,9 @@
 
   function metricas(s, opts) {
     opts = opts || {};
-    const baseList = Array.isArray(opts.prospectos) ? opts.prospectos : ((s && s.prospectos) || []);
+    const rawList = Array.isArray(opts.prospectos) ? opts.prospectos : ((s && s.prospectos) || []);
+    const sucFiltro = String(opts.sucursal || '').trim();
+    const baseList = sucFiltro ? rawList.filter((p) => p && p.sucursal === sucFiltro) : rawList;
     const rango = opts.periodo
       ? (opts.periodo.startMs !== undefined ? opts.periodo : rangoPeriodo(opts.periodo))
       : rangoPeriodo({ tipo: 'todo' });
@@ -1699,7 +1707,9 @@
       porAgente: {},
     };
 
-    const ensureSuc = (suc) => (porSucursal[suc] = porSucursal[suc] || { total: 0, desembolsado: 0, monto: 0 });
+    const ensureSuc = (suc) => (porSucursal[suc] = porSucursal[suc] || {
+      total: 0, nuevo: 0, gestion: 0, pescado: 0, seguimiento: 0, descartado: 0, desembolsado: 0, monto: 0,
+    });
     const ensureProm = (p) => {
       const uOrig = s && s.usuarios ? user(s, p.promotor_origen_id) : null;
       const sucOrig = p.sucursal_origen || (uOrig && uOrig.sucursal) || p.sucursal;
@@ -1726,6 +1736,11 @@
 
       const ps = ensureSuc(p.sucursal);
       ps.total++;
+      if (p.estado === 'nuevo') ps.nuevo++;
+      else if (p.estado === 'gestion') ps.gestion++;
+      else if (p.estado === 'pescado') ps.pescado++;
+      else if (p.estado === 'seguimiento') ps.seguimiento++;
+      else if (p.estado === 'descartado') ps.descartado++;
 
       if (p.gestorId) {
         const pg = ensureGes(p.gestorId, p.sucursal);
@@ -1867,6 +1882,7 @@
       callCenterDirecto: ccDirecto,
       conversion,
       tasaCierrePeriodo,
+      sucursal: sucFiltro,
       periodo: rango,
       comparativo,
     };
@@ -1876,9 +1892,194 @@
     return res;
   }
 
+  // Branch performance & bottleneck analyzer (SLA aging > umbralHoras = stalled)
+  function analizarSucursales(s, opts) {
+    opts = opts || {};
+    const rawList = Array.isArray(opts.prospectos) ? opts.prospectos : ((s && s.prospectos) || []);
+    const sucFiltro = String(opts.sucursal || '').trim();
+    const umbralHoras = Number(opts.umbralHoras) > 0 ? Number(opts.umbralHoras) : 24;
+    const nowMs = clock().getTime();
+    const rango = opts.periodo
+      ? (opts.periodo.startMs !== undefined ? opts.periodo : rangoPeriodo(opts.periodo))
+      : rangoPeriodo({ tipo: 'todo' });
+
+    const emailsGer = (s && s.config && s.config.emailsGerentes) || defaultConfig().emailsGerentes;
+    const cfgSucs = ((s && s.config && s.config.sucursales) || defaultConfig().sucursales).filter((x) => x !== 'Casa Matriz');
+    const sucSet = new Set(sucFiltro ? [sucFiltro] : cfgSucs);
+    if (!sucFiltro) {
+      rawList.forEach((p) => { if (p && p.sucursal) sucSet.add(p.sucursal); });
+    }
+
+    const bySuc = new Map();
+    for (const suc of sucSet) {
+      bySuc.set(suc, {
+        sucursal: suc,
+        emailGerente: emailsGer[suc] || '',
+        captados: 0,
+        nuevo: 0,
+        gestion: 0,
+        pescado: 0,
+        seguimiento: 0,
+        descartado: 0,
+        activos: 0,
+        desembolsado: 0,
+        monto: 0,
+        conversion: 0,
+        estancados: 0,
+        estancadosArrastre: 0,
+        estancadosTotal: 0,
+        enRiesgo: 0,
+        maxHoras: 0,
+        estancadosPorEtapa: { nuevo: 0, gestion: 0, pescado: 0, seguimiento: 0 },
+        cuelloEtapa: null,
+        salud: 'sin_actividad',
+      });
+    }
+
+    const baseList = sucFiltro ? rawList.filter((p) => p && p.sucursal === sucFiltro) : rawList;
+    const captadosList = filtrarPorPeriodo(baseList, rango, { campo: 'creado' });
+    const desembolsadosList = filtrarPorPeriodo(baseList, rango, { campo: 'desembolso' });
+    const arrastreList = pendientesAnteriores(baseList, rango);
+    const casosEstancados = [];
+
+    const calcHoras = (p) => {
+      const refMs = parseTimestampMs(p.actualizado || p.creado);
+      if (Number.isNaN(refMs)) return 0;
+      return Math.max(0, (nowMs - refMs) / 3600000);
+    };
+
+    const getResponsable = (p) => {
+      if (p.estado === 'nuevo' || p.estado === 'gestion') {
+        return (p.cc && p.cc.agente) ? `CC: ${p.cc.agente}` : 'Cola Call Center';
+      }
+      if (p.estado === 'pescado') return `Gerencia ${p.sucursal}`;
+      const parts = [];
+      if (esCallCenterDirecto(p)) {
+        if (p.asignadoPromotorNombre) parts.push(p.asignadoPromotorNombre);
+      } else if (p.promotor_nombre) {
+        parts.push(p.promotor_nombre);
+      }
+      if (p.gestorId && s && s.usuarios) {
+        const g = user(s, p.gestorId);
+        if (g) parts.push(g.nombre);
+      }
+      return parts.join(' + ') || (p.gerencia && p.gerencia.asignadoA) || `Sucursal ${p.sucursal}`;
+    };
+
+    const registrarAging = (row, p, esArrastre) => {
+      const hrs = calcHoras(p);
+      if (hrs > row.maxHoras) row.maxHoras = Math.floor(hrs);
+      if (hrs > umbralHoras) {
+        if (esArrastre) row.estancadosArrastre++;
+        else row.estancados++;
+        if (p.estado in row.estancadosPorEtapa) row.estancadosPorEtapa[p.estado]++;
+        casosEstancados.push({
+          id: p.id,
+          nombre: p.nombre,
+          sucursal: p.sucursal,
+          estado: p.estado,
+          horas: Math.floor(hrs),
+          dias: Math.floor(hrs / 24),
+          monto: Number((p.cc && p.cc.monto) || p.monto || 0),
+          promotor_nombre: p.promotor_nombre,
+          origenDirecto: esCallCenterDirecto(p),
+          arrastre: Boolean(esArrastre),
+          responsable: getResponsable(p),
+        });
+      } else if (hrs >= 4) {
+        row.enRiesgo++;
+      }
+    };
+
+    captadosList.forEach((p) => {
+      const row = bySuc.get(p.sucursal);
+      if (!row) return;
+      row.captados++;
+      if (p.estado === 'nuevo') row.nuevo++;
+      else if (p.estado === 'gestion') row.gestion++;
+      else if (p.estado === 'pescado') row.pescado++;
+      else if (p.estado === 'seguimiento') row.seguimiento++;
+      else if (p.estado === 'descartado') row.descartado++;
+
+      if (p.estado !== 'desembolsado' && p.estado !== 'descartado') {
+        row.activos++;
+        registrarAging(row, p, false);
+      }
+    });
+
+    desembolsadosList.forEach((p) => {
+      const row = bySuc.get(p.sucursal);
+      if (!row) return;
+      row.desembolsado++;
+      row.monto += Number((p.desembolso && p.desembolso.monto) || (p.cc && p.cc.monto) || p.monto || 0);
+    });
+
+    arrastreList.forEach((p) => {
+      const row = bySuc.get(p.sucursal);
+      if (!row) return;
+      registrarAging(row, p, true);
+    });
+
+    const stagePriority = ['pescado', 'seguimiento', 'nuevo', 'gestion'];
+    const saludOrder = { critico: 0, atencion: 1, saludable: 2, sin_actividad: 3 };
+    let totalEstancados = 0;
+    let totalEstancadosArrastre = 0;
+    let totalEstancadosActivos = 0;
+    let totalEnRiesgo = 0;
+    let sucursalesConCuello = 0;
+
+    const sucursales = [...bySuc.values()].map((row) => {
+      row.conversion = row.captados ? Math.min(100, Math.round((row.desembolsado / row.captados) * 100)) : 0;
+      row.estancadosTotal = row.estancados + row.estancadosArrastre;
+      if (row.estancadosTotal > 0) {
+        let topStage = null;
+        let topCnt = 0;
+        for (const st of stagePriority) {
+          if (row.estancadosPorEtapa[st] > topCnt) {
+            topCnt = row.estancadosPorEtapa[st];
+            topStage = st;
+          }
+        }
+        row.cuelloEtapa = topStage;
+      }
+      if (row.estancadosTotal >= 2 || (row.estancadosTotal >= 1 && row.maxHoras >= 72)) row.salud = 'critico';
+      else if (row.estancadosTotal >= 1 || row.enRiesgo >= 2) row.salud = 'atencion';
+      else if (row.captados === 0 && row.desembolsado === 0) row.salud = 'sin_actividad';
+      else row.salud = 'saludable';
+
+      totalEstancados += row.estancados;
+      totalEstancadosArrastre += row.estancadosArrastre;
+      totalEstancadosActivos += row.estancadosTotal;
+      totalEnRiesgo += row.enRiesgo;
+      if (row.estancadosTotal > 0) sucursalesConCuello++;
+      return row;
+    }).sort((a, b) =>
+      saludOrder[a.salud] - saludOrder[b.salud] ||
+      b.estancadosTotal - a.estancadosTotal ||
+      b.captados - a.captados ||
+      b.monto - a.monto ||
+      a.sucursal.localeCompare(b.sucursal)
+    );
+
+    casosEstancados.sort((a, b) => b.horas - a.horas || b.monto - a.monto);
+
+    return {
+      umbralHoras,
+      periodo: rango,
+      sucursal: sucFiltro,
+      totalEstancados,
+      totalEstancadosArrastre,
+      totalEstancadosActivos,
+      totalEnRiesgo,
+      sucursalesConCuello,
+      sucursales,
+      casosEstancados,
+    };
+  }
+
   // ---------- seed ----------
   function seed() {
-    const s = { version: 1, officialPromotersV2: true, realRosterV3: true, realRosterV4: true, config: defaultConfig(), usuarios: [], prospectos: [], notificaciones: [], auditoria: [] };
+    const s = { version: 1, officialPromotersV2: true, realRosterV3: true, realRosterV4: true, supervisorsV5: true, config: defaultConfig(), usuarios: [], prospectos: [], notificaciones: [], auditoria: [] };
     const usados = new Set();
     const U = (id, nombre, rol, sucursal, username, password, email, cedula) => {
       const uname = username ? normUser(username) : genUsername(nombre, usados);
@@ -1903,6 +2104,10 @@
 
     // 1. ADMINISTRADOR GENERAL (1 — Casa Matriz)
     const admin = U('u-admin', 'Enrique José Castillo Sobalvarro', 'admin', 'Casa Matriz', 'admin', 'admin123', 'alfacreditenrique@gmail.com', '161-280698-1001F');
+
+    // 1b. SUPERVISORES GENERALES (2 — Casa Matriz · Cartilla Oficial RRHH: solo métricas y prospectos de todas las sucursales)
+    U('u-sup-yesser', 'Yesser Iván García González', 'supervisor', 'Casa Matriz', 'yesser.garcia', 'yesser123', '', '321-210182-0001Q');
+    U('u-sup-bayardo', 'Bayardo Francisco Betanco Morales', 'supervisor', 'Casa Matriz', 'bayardo.betanco', 'bayardo123', '', '162-211185-0000X');
 
     // 2. AGENTES DE CALL CENTER (3 — Casa Matriz · Cartilla Oficial RRHH)
     const cc1 = U('u-cc-betsy', 'Betsy Mabell Ruíz Herrera', 'callcenter', 'Casa Matriz', 'betsy.ruiz', 'betsy123', 'betsy.callcenter@alfacreditsa.com', '321-220493-1000N');
@@ -2057,7 +2262,7 @@
     }
     // keep a few unread so the bell shows a counter, but don't flood toasts on first open
     s.notificaciones.forEach((n) => { n.toasted = true; n.leida = Date.now() - new Date(n.ts) > 2.5 * 864e5; });
-    auditar(s, admin, 'Sistema inicializado', 'Base oficial de 79 colaboradores activos (Cartilla Oficial RRHH) cargada en AlfaTrack.');
+    auditar(s, admin, 'Sistema inicializado', 'Base oficial de 81 colaboradores activos (Cartilla Oficial RRHH) cargada en AlfaTrack.');
     return s;
   }
 
@@ -2078,7 +2283,7 @@
     const needsRealRosterV4 = !s.realRosterV4 && !scoped;
 
     if (needsRealRosterV4) {
-      // One-time cleanup: replace legacy roster with the verified 79-person real HR roster,
+      // One-time cleanup: replace legacy roster with the verified real HR roster,
       // preserving custom passwords already configured on matching user IDs.
       const prevById = new Map(s.usuarios.map((u) => [u.id, u]));
       s.usuarios = base.usuarios.map((bu) => {
@@ -2090,6 +2295,17 @@
         }
         return clone;
       });
+    } else if (!scoped && !s.supervisorsV5) {
+      // Non-destructive v5 migration: add default Supervisor General accounts without touching existing users/prospects
+      const existingIds = new Set(s.usuarios.map((u) => u.id));
+      const existingUnames = new Set(s.usuarios.map((u) => (u.username || '').toLowerCase()));
+      for (const bu of base.usuarios.filter((x) => x.rol === 'supervisor')) {
+        if (!existingIds.has(bu.id) && !existingUnames.has(bu.username.toLowerCase())) {
+          s.usuarios.push(JSON.parse(JSON.stringify(bu)));
+          existingIds.add(bu.id);
+          existingUnames.add(bu.username.toLowerCase());
+        }
+      }
     }
 
     const byId = new Map(s.usuarios.map((u) => [u.id, u]));
@@ -2128,6 +2344,7 @@
     s.officialPromotersV2 = true;
     s.realRosterV3 = true;
     s.realRosterV4 = true;
+    s.supervisorsV5 = true;
     s.notificaciones = Array.isArray(s.notificaciones) ? s.notificaciones : (scoped ? [] : base.notificaciones);
     s.auditoria = Array.isArray(s.auditoria) ? s.auditoria : (scoped ? [] : base.auditoria);
     return s;
@@ -2141,6 +2358,6 @@
     categorizarTelefonoCSV, resolverPromotorCSV, clasificarFilasCSV, importarFilasCSV,
     cambiarEstado, agregarNota, adminEditarProspecto, guardarUsuario, toggleUsuario, guardarConfig, marcarLeidas,
     fechaClave, mesClave, semanaClave, fechaDesembolso, fechaCalificado, fechaAsignado, rangoPeriodo, enRango, filtrarPorPeriodo, pendientesAnteriores, mesesDisponibles, seriesTemporales, resumenMensual,
-    metricas, gerentesDe, seed, upgradeState,
+    metricas, analizarSucursales, gerentesDe, seed, upgradeState,
   };
 });

@@ -1,6 +1,6 @@
 // App-shell cache so AlfaTrack opens offline once installed. Bump CACHE when shipping new files.
-const CACHE = 'alfatrack-v12';
-const SHELL = ['./', './index.html', './styles.css?v=12', './core.js?v=12', './sound.js?v=12', './app.js?v=12', './icon.svg', './manifest.webmanifest'];
+const CACHE = 'alfatrack-v13';
+const SHELL = ['./', './index.html', './styles.css?v=13', './core.js?v=13', './sound.js?v=13', './app.js?v=13', './icon.svg', './manifest.webmanifest'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

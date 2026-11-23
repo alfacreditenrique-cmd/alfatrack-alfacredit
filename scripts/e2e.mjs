@@ -476,6 +476,102 @@ try {
   await shot('11-period-metrics-dark-mobile', 390, 844, true);
   await ev(H + `if (document.documentElement.dataset.theme === 'dark') click('[data-action=toggle-theme]');`);
 
+  // 12. Admin General branch filter & bottleneck visibility in Métricas + jump to Prospectos filtered by branch
+  await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  r = await ev(H + `
+    await loginAs('admin', 'admin123');
+    click('.tabs button', 'Métricas');
+    click('[data-action=periodo-tipo][data-val=todo]');
+    const hasBranchBar = !!$('.branch-bar') && !!$('[data-change=metrica-sucursal]');
+    const hasBottleneckPanel = $('#app').textContent.includes('Rendimiento y Cuellos de Botella por Sucursal');
+    const allTotal = Number($('.kpis .kpi b')?.textContent || '0');
+    // Filter by Managua via branch chip
+    click('.branch-chips button', 'Managua');
+    const mgaTotal = Number($('.kpis .kpi b')?.textContent || '0');
+    const mgaTitleOk = $('#app').textContent.includes('Avance por Fecha — Sucursal Managua') && $('[data-change=metrica-sucursal]')?.value === 'Managua';
+    // Export branch CSV
+    click('[data-action=exportar-metricas-csv]');
+    const csvMgaToast = toasts().some(t => t.includes('Managua'));
+    // Plant a stale sub-filter in Prospectos, then verify jump from Métricas clears stale filters and scopes cleanly to Managua
+    click('.tabs button', 'Prospectos');
+    set($('form[data-form=filtros]')?.estado, 'desembolsado');
+    click('.tabs button', 'Métricas');
+    click('.branch-chips button', 'Managua');
+    // Jump directly to Prospectos filtered by Managua
+    click('[data-action=ir-prospectos-sucursal]');
+    const jumpedToProspectos = $('form[data-form=filtros]')?.sucursal.value === 'Managua' && $('form[data-form=filtros]')?.estado.value === '' && $('#app').textContent.includes('Pipeline — Sucursal Managua');
+    // Switch back to Métricas and reset to Todas
+    click('.tabs button', 'Métricas');
+    click('.branch-chips button', 'Todas');
+    const resetTotal = Number($('.kpis .kpi b')?.textContent || '0');
+    return { hasBranchBar, hasBottleneckPanel, allTotal, mgaTotal, mgaTitleOk, csvMgaToast, jumpedToProspectos, resetOk: resetTotal === allTotal && mgaTotal > 0 && mgaTotal < allTotal };`);
+  assert.ok(r.hasBranchBar && r.hasBottleneckPanel && r.mgaTitleOk && r.csvMgaToast && r.jumpedToProspectos && r.resetOk, JSON.stringify(r));
+
+  // 13. Supervisor General role (Yesser & Bayardo): ONLY Métricas + Prospectos across all branches, read-only cards, bottlenecks visible, /turso blocked, mobile 390px + dark mode clean
+  r = await ev(H + `
+    await loginAs('yesser.garcia', 'yesser123');
+    const whoYesser = $('.who')?.textContent || '';
+    const tabLabels = $$('.tabs button').map(b => b.textContent.trim());
+    const onlyTwoTabs = tabLabels.length === 2 && tabLabels[0].includes('Métricas') && tabLabels[1].includes('Prospectos');
+    const noAdminTabs = !tabLabels.some(t => /Usuarios|Base de Datos|Configuración|Auditoría|Depurador/i.test(t));
+    click('[data-action=periodo-tipo][data-val=todo]');
+    const seesBranchTable = $('#app').textContent.includes('Rendimiento y Cuellos de Botella por Sucursal') && $('#app').textContent.includes('Managua') && $('#app').textContent.includes('Masaya');
+    const seesBottlenecks = $('#app').textContent.includes('Casos Estancados') || $('#app').textContent.includes('Flujo saludable');
+    // Filter by Masaya via select dropdown
+    set($('[data-change=metrica-sucursal]'), 'Masaya');
+    const supMasayaOk = $('#app').textContent.includes('Avance por Fecha — Sucursal Masaya');
+    // Switch to Prospectos tab: sees all branches, ZERO edit/change-state buttons, can open Historial drawer & add supervisory note
+    click('.tabs button', 'Prospectos');
+    const supProspectRows = $$('#app table tbody tr').length;
+    const noEditBtn = !$('[data-action=editar]');
+    const noStateBtn = !$('[data-action=estado]');
+    $('[data-action=ver]')?.click();
+    await waitFor(() => !!$('.modal.drawer'));
+    const slaBefore = $('.modal.drawer .sla')?.textContent || '';
+    const nf = $('form[data-form=nota]');
+    set(nf.texto, 'Revisado por Yesser desde Supervisión General.');
+    nf.requestSubmit();
+    await waitFor(() => $('.modal .timeline')?.textContent.includes('Revisado por Yesser'));
+    const slaAfter = $('.modal.drawer .sla')?.textContent || '';
+    const slaPreserved = slaBefore === slaAfter;
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+
+    // Also verify Bayardo logs in cleanly with same 2-tab supervisor interface & mi-clave requires current password
+    await loginAs('bayardo.betanco', 'bayardo123');
+    const whoBayardo = $('.who')?.textContent || '';
+    const bayardoTwoTabs = $$('.tabs button').length === 2;
+    click('[data-action=mi-clave]');
+    await waitFor(() => !!$('form[data-form=mi-clave]'));
+    const miClaveRequiresCurrent = !!$('form[data-form=mi-clave] input[name=passwordActual][required]');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    return {
+      whoYesserOk: /Supervisor General/.test(whoYesser) && /Yesser Iván García González/.test(whoYesser),
+      whoBayardoOk: /Supervisor General/.test(whoBayardo) && /Bayardo Francisco Betanco Morales/.test(whoBayardo),
+      onlyTwoTabs, noAdminTabs, seesBranchTable, seesBottlenecks, supMasayaOk,
+      supProspectRows, noEditBtn, noStateBtn, slaPreserved, bayardoTwoTabs, miClaveRequiresCurrent,
+    };`);
+  assert.ok(
+    r.whoYesserOk && r.whoBayardoOk && r.onlyTwoTabs && r.noAdminTabs &&
+    r.seesBranchTable && r.seesBottlenecks && r.supMasayaOk &&
+    r.supProspectRows >= 5 && r.noEditBtn && r.noStateBtn && r.slaPreserved && r.bayardoTwoTabs && r.miClaveRequiresCurrent,
+    JSON.stringify(r)
+  );
+  await shot('12-supervisor-desktop', 1280, 900, false);
+
+  // Verify Supervisor visiting /turso does NOT see Database Manager, and mobile 390px + dark mode has zero overflow
+  await send('Page.navigate', { url: tursoUrl }); await sleep(900);
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await sleep(200);
+  r = await ev(H + `
+    if (document.documentElement.dataset.theme !== 'dark') click('[data-action=toggle-theme]');
+    const noDbManager = !$('#app').textContent.includes('Gestor de Base de Datos en la Nube') && !$('#app').textContent.includes('Consola SQL');
+    const supMobileTabs = $$('.mobile-nav button').length === 2;
+    const noHorizOverflow = document.documentElement.scrollWidth <= window.innerWidth + 1;
+    return { noDbManager, supMobileTabs, noHorizOverflow };`);
+  assert.ok(r.noDbManager && r.supMobileTabs && r.noHorizOverflow, JSON.stringify(r));
+  await shot('13-supervisor-mobile-dark', 390, 844, true);
+  await ev(H + `if (document.documentElement.dataset.theme === 'dark') click('[data-action=toggle-theme]');`);
+
   assert.deepStrictEqual(errors, [], 'no console errors');
   console.log('E2E OK');
 } catch (e) {

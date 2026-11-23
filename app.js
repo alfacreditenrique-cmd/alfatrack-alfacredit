@@ -83,6 +83,7 @@
     gerOrigen: '',
     ccSyncStatus: null,
     tab: isDbManagerUrl() ? { adm: 'bd' } : {},
+    sucursalMetrica: '',
     periodo: { tipo: 'mes', mes: '', desde: '', hasta: '', granularidad: 'auto' },
     f: { sucursal: '', estado: '', origen: '', tipoCredito: '', plataforma: '', desde: '', hasta: '', q: '' },
     csv: { filas: [], clasif: null, tab: 'validos', rawText: '' },
@@ -200,6 +201,7 @@
     ui.gerOrigen = '';
     ui.ccSyncStatus = null;
     ui.tab = isDbManagerUrl() ? { adm: 'bd' } : {};
+    ui.sucursalMetrica = '';
     ui.periodo = { tipo: 'mes', mes: '', desde: '', hasta: '', granularidad: 'auto' };
     ui.f = { sucursal: '', estado: '', origen: '', tipoCredito: '', plataforma: '', desde: '', hasta: '', q: '' };
     ui.csv = { filas: [], clasif: null, tab: 'validos', rawText: '' };
@@ -1587,11 +1589,12 @@
 
   function filtrarUsuarios() {
     const q = ui.userSearch.trim().toLowerCase();
+    const rolOrd = (r) => (r === 'admin' ? 0 : r === 'supervisor' ? 1 : 2);
     return S.usuarios.filter((x) =>
       (!ui.userRoleFilter || x.rol === ui.userRoleFilter) &&
       (!ui.userBranchFilter || x.sucursal === ui.userBranchFilter) &&
       (!q || [x.nombre, x.username, x.sucursal, x.email, C.ROLES[x.rol]].join(' ').toLowerCase().includes(q))
-    ).sort((a, b) => (a.rol === 'admin' ? -1 : b.rol === 'admin' ? 1 : a.rol.localeCompare(b.rol) || a.sucursal.localeCompare(b.sucursal) || a.nombre.localeCompare(b.nombre)));
+    ).sort((a, b) => rolOrd(a.rol) - rolOrd(b.rol) || a.rol.localeCompare(b.rol) || a.sucursal.localeCompare(b.sucursal) || a.nombre.localeCompare(b.nombre));
   }
 
   function renderUsuariosRows(usuariosFiltrados, u) {
@@ -1609,6 +1612,206 @@
       </td></tr>`).join('') || '<tr><td colspan="7">Sin usuarios que coincidan con el filtro.</td></tr>';
   }
 
+  const fmtHorasEst = (hrs) => {
+    const n = Math.max(0, Math.floor(Number(hrs) || 0));
+    if (n < 24) return `${n}h`;
+    const d = Math.floor(n / 24);
+    const rem = n % 24;
+    return rem ? `${d}d ${rem}h` : `${d}d`;
+  };
+
+  function badgeSaludSucursal(salud) {
+    if (salud === 'critico') return '<span class="badge b-red">🔴 Cuello de botella</span>';
+    if (salud === 'atencion') return '<span class="badge b-amber">🟡 Atención</span>';
+    if (salud === 'saludable') return '<span class="badge b-green">🟢 Fluida</span>';
+    return '<span class="badge b-gray">⚪ Sin mov.</span>';
+  }
+
+  function barraSucursalHTML(sucSel, analisisAll) {
+    const list = (analisisAll && analisisAll.sucursales) || [];
+    const byName = new Map(list.map((x) => [x.sucursal, x]));
+    const cfgSucs = (S.config.sucursales || []).filter((x) => x !== 'Casa Matriz' || byName.has(x));
+    const sucursales = [...new Set([...cfgSucs, ...list.map((x) => x.sucursal)])];
+    return `<section class="period-bar branch-bar" aria-label="Filtro por sucursal">
+      <div class="period-head">
+        <div class="period-title">
+          <span class="period-badge">🏢 ${sucSel ? `Sucursal: ${h(sucSel)}` : 'Todas las sucursales'}</span>
+          ${sucSel
+            ? `<button type="button" class="btn sm ghost" data-action="ir-prospectos-sucursal" data-val="${h(sucSel)}">📋 Ver prospectos de ${h(sucSel)}</button>
+               <button type="button" class="btn sm ghost" data-action="metrica-sucursal" data-val="">✖ Todas</button>`
+            : `<span class="period-cut">${analisisAll.sucursalesConCuello ? `🔴 ${analisisAll.sucursalesConCuello} sucursal(es) con estancamiento >${analisisAll.umbralHoras}h` : '🟢 Sin cuellos de botella >24h'}</span>`}
+        </div>
+        <div class="period-pickers">
+          <select class="period-select" data-change="metrica-sucursal" aria-label="Filtrar métricas por sucursal">
+            <option value="" ${!sucSel ? 'selected' : ''}>Todas las sucursales</option>
+            ${sucursales.map((suc) => {
+              const info = byName.get(suc);
+              const estCnt = info ? (info.estancadosTotal ?? info.estancados) : 0;
+              const tag = estCnt ? ` (🔴 ${estCnt} estanc.)` : (info && info.captados ? ` (${info.captados})` : '');
+              return `<option value="${h(suc)}" ${suc === sucSel ? 'selected' : ''}>${h(suc)}${tag}</option>`;
+            }).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="branch-chips" role="group" aria-label="Sucursales rápidas">
+        <button type="button" class="chip ${!sucSel ? 'on' : ''}" data-action="metrica-sucursal" data-val="">Todas</button>
+        ${sucursales.map((suc) => {
+          const info = byName.get(suc);
+          const dot = info && info.salud === 'critico' ? '🔴 ' : info && info.salud === 'atencion' ? '🟡 ' : info && info.salud === 'saludable' ? '🟢 ' : '';
+          const cnt = info ? info.captados : 0;
+          return `<button type="button" class="chip ${suc === sucSel ? 'on' : ''}" data-action="metrica-sucursal" data-val="${h(suc)}">${dot}${h(suc)} <span class="pill">${cnt}</span></button>`;
+        }).join('')}
+      </div>
+    </section>`;
+  }
+
+  function vistaMetricasEjecutivas(u) {
+    const rango = getPeriodoActivo();
+    const knownBranches = new Set([...(S.config.sucursales || []), ...S.prospectos.map((p) => p.sucursal).filter(Boolean)]);
+    if (ui.sucursalMetrica && !knownBranches.has(ui.sucursalMetrica)) ui.sucursalMetrica = '';
+    const sucSel = ui.sucursalMetrica || '';
+    const baseProspectos = sucSel ? S.prospectos.filter((p) => p.sucursal === sucSel) : S.prospectos;
+    const m = C.metricas(S, { prospectos: baseProspectos, periodo: rango, incluirComparativo: true, granularidad: ui.periodo.granularidad || 'auto' });
+    const cmp = m.comparativo;
+    const max = Math.max(1, ...Object.values(m.porEstado));
+    const analisisAll = C.analizarSucursales(S, { prospectos: S.prospectos, periodo: rango });
+    const analisis = sucSel ? C.analizarSucursales(S, { prospectos: S.prospectos, periodo: rango, sucursal: sucSel }) : analisisAll;
+    const gestoresList = Object.values(m.porGestor || {}).sort((a, b) => b.monto - a.monto || b.total - a.total);
+    const scopeLbl = sucSel ? `Sucursal ${sucSel}` : 'Global';
+    const totalEstAct = analisis.totalEstancadosActivos ?? (analisis.totalEstancados + (analisis.totalEstancadosArrastre || 0));
+
+    const bottleneckBanner = totalEstAct > 0
+      ? `<div class="bottleneck-strip is-hot">
+          <span>🔴 <b>${totalEstAct} caso(s) estancado(s) (&gt;${analisis.umbralHoras}h sin avance)</b>${sucSel ? ` en <b>${h(sucSel)}</b>` : ` en <b>${analisis.sucursalesConCuello} sucursal(es)</b>`}${analisis.totalEstancadosArrastre ? ` · 📌 incl. ${analisis.totalEstancadosArrastre} de períodos anteriores` : ''}${analisis.totalEnRiesgo ? ` · 🟡 ${analisis.totalEnRiesgo} en atención (4–24h)` : ''}</span>
+          ${sucSel ? `<button type="button" class="btn sm ghost" data-action="ir-prospectos-sucursal" data-val="${h(sucSel)}">Ver gestiones →</button>` : ''}
+        </div>`
+      : `<div class="bottleneck-strip is-ok">
+          <span>🟢 <b>Flujo saludable${sucSel ? ` en ${h(sucSel)}` : ''}</b> · Sin casos estancados &gt;${analisis.umbralHoras}h en ${h(rango.etiquetaCorta)}${analisis.totalEnRiesgo ? ` · 🟡 ${analisis.totalEnRiesgo} en atención (4–24h)` : ''}</span>
+        </div>`;
+
+    return `${barraPeriodoHTML(baseProspectos)}
+      ${barraSucursalHTML(sucSel, analisisAll)}
+      <section class="kpis four">
+        <div class="kpi"><b>${m.total}</b><span>Prospectos captados${sucSel ? ` (${h(sucSel)})` : ''}</span>${cmp ? deltaHTML(cmp.deltaTotal, cmp.etiqueta) : ''}</div>
+        <div class="kpi green"><b>${m.desembolsados}</b><span>Desembolsados</span>${cmp ? deltaHTML(cmp.deltaDesembolsados, cmp.etiqueta) : ''}${m.desembolsosArrastre ? `<small class="kpi-sub">+${m.desembolsosArrastre} de mes anterior</small>` : ''}</div>
+        <div class="kpi blue"><b>${m.tasaCierrePeriodo}%</b><span>Conversión período</span><small class="kpi-sub">${m.calificados} calificados</small></div>
+        <div class="kpi lime"><b>${money(m.montoColocado)}</b><span>Monto colocado</span>${cmp ? deltaHTML(cmp.deltaMonto, cmp.etiqueta, true) : ''}</div>
+      </section>
+      ${bottleneckBanner}
+
+      <div class="panel">
+        <div class="toolbar-row">
+          <div>
+            <h3 style="margin:0">🏢 Rendimiento y Cuellos de Botella por Sucursal — <small>${h(rango.etiquetaCorta)}</small></h3>
+            <small>Estado de gestiones por etapa y alertas de estancamiento (&gt;24h sin avance). Toca una sucursal para ver su rendimiento completo.</small>
+          </div>
+          ${sucSel ? `<button type="button" class="btn sm ghost" data-action="metrica-sucursal" data-val="">Ver todas las sucursales</button>` : ''}
+        </div>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Sucursal</th><th>Salud</th><th>Captados</th><th>Cola CC</th><th>Pescados</th><th>Seguim.</th><th>Desemb.</th><th>Conv.</th><th>Monto</th><th>Estancados (&gt;24h)</th><th>Acción</th></tr></thead>
+          <tbody>
+            ${analisis.sucursales.map((x) => `<tr class="${sucSel === x.sucursal ? 'is-active-period' : ''}">
+              <td><b>${h(x.sucursal)}</b><br><small>${h(x.emailGerente || '—')}</small></td>
+              <td>${badgeSaludSucursal(x.salud)}</td>
+              <td class="tnum"><b>${x.captados}</b></td>
+              <td class="tnum">${x.nuevo + x.gestion}</td>
+              <td class="tnum">${x.pescado}</td>
+              <td class="tnum">${x.seguimiento}</td>
+              <td class="tnum"><b>${x.desembolsado}</b></td>
+              <td class="tnum">${x.conversion}%</td>
+              <td class="money">${money(x.monto)}</td>
+              <td>${(x.estancadosTotal ?? x.estancados)
+                ? `<span class="sla sla-hot">🔴 ${x.estancadosTotal ?? x.estancados} (${fmtHorasEst(x.maxHoras)} máx)</span>${x.cuelloEtapa ? `<br><small>Cuello: ${h(est(x.cuelloEtapa))}</small>` : ''}${x.estancadosArrastre ? `<br><small>📌 incl. ${x.estancadosArrastre} arrastre</small>` : ''}`
+                : (x.enRiesgo ? `<span class="sla sla-warn">🟡 ${x.enRiesgo} en 4–24h</span>` : '<span class="sla sla-ok">🟢 0</span>')}</td>
+              <td class="actions">
+                ${sucSel === x.sucursal
+                  ? `<button type="button" class="btn sm primary" data-action="ir-prospectos-sucursal" data-val="${h(x.sucursal)}">📋 Ver casos</button>`
+                  : `<button type="button" class="btn sm ghost" data-action="metrica-sucursal" data-val="${h(x.sucursal)}">🔍 Filtrar</button>`}
+              </td>
+            </tr>`).join('') || '<tr><td colspan="11">Sin sucursales configuradas.</td></tr>'}
+          </tbody>
+        </table></div>
+      </div>
+
+      ${analisis.casosEstancados.length ? `<div class="panel">
+        <h3>⏱️ Detalle de Casos Estancados (&gt;${analisis.umbralHoras}h sin movimiento) — <small>${h(scopeLbl)} · ${analisis.casosEstancados.length} caso(s)</small></h3>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Tiempo</th><th>Cliente</th><th>Sucursal</th><th>Etapa estancada</th><th>Responsable actual</th><th>Monto</th><th></th></tr></thead>
+          <tbody>
+            ${analisis.casosEstancados.slice(0, 15).map((c) => `<tr>
+              <td><span class="sla sla-hot">🔴 ${fmtHorasEst(c.horas)}</span>${c.arrastre ? '<br><span class="badge b-amber">📌 Arrastre</span>' : ''}</td>
+              <td><b>${h(c.nombre)}</b></td>
+              <td>${h(c.sucursal)}</td>
+              <td>${badgeEstado(c.estado)}</td>
+              <td><small>${h(c.responsable)}</small></td>
+              <td class="money">${money(c.monto)}</td>
+              <td><button type="button" class="btn sm ghost" data-action="ver" data-id="${c.id}">🕒 Ver historial</button></td>
+            </tr>`).join('')}
+          </tbody>
+        </table></div>
+      </div>` : ''}
+
+      ${panelMetricasFechaHTML(baseProspectos, { titulo: sucSel ? `📈 Avance por Fecha — Sucursal ${sucSel}` : '📈 Avance Global por Fecha y Cantidades', showAgentTable: true, currentUser: u })}
+      <div class="cols two">
+        <div class="panel"><h3>Embudo por estado (${h(scopeLbl)}) — <small>${h(rango.etiquetaCorta)}</small></h3>${C.ESTADOS.map((e) => `<div class="hbar"><span>${h(est(e))}</span><div><i class="b-${SEM[e]}" style="width:${(m.porEstado[e] / max) * 100}%"></i></div><b class="tnum">${m.porEstado[e]}</b></div>`).join('')}</div>
+        <div class="panel">
+          <h3>Por Tipo de Crédito y Canal (${h(scopeLbl)})</h3>
+          ${Object.entries(m.porTipoCredito || {}).map(([k, v]) => `<div class="hbar"><span>${h(k)}</span><div><i class="b-blue" style="width:${(v / Math.max(1, m.total)) * 100}%"></i></div><b class="tnum">${v}</b></div>`).join('') || '<p class="hint">Sin registros en este período.</p>'}
+          <hr style="border:0;border-top:1px solid var(--line);margin:10px 0">
+          ${Object.entries(m.porPlataforma || {}).map(([k, v]) => `<div class="hbar"><span>${h(k)}</span><div><i class="b-green" style="width:${(v / Math.max(1, m.total)) * 100}%"></i></div><b class="tnum">${v}</b></div>`).join('')}
+        </div>
+      </div>
+      <div class="panel"><h3>Ranking de promotores (comisión por origen · ${h(scopeLbl)}) — <small>${h(rango.etiquetaCorta)}</small></h3><div class="table-wrap"><table class="table"><thead><tr><th>Promotor</th><th>Sucursal</th><th>Captados</th><th>Desembolsados</th><th>Monto</th></tr></thead><tbody>
+        ${Object.values(m.porPromotor).sort((a, b) => b.monto - a.monto || b.total - a.total).map((x) => `<tr><td>${originBadge({ promotor_nombre: x.nombre, sucursal: x.sucursal }, false)}</td><td>${h(x.sucursal)}</td><td class="tnum">${x.total}</td><td class="tnum">${x.desembolsado}</td><td class="money">${money(x.monto)}</td></tr>`).join('') || '<tr><td colspan="5">Sin actividad de promotores en este período.</td></tr>'}</tbody></table></div></div>
+      ${gestoresList.length ? `<div class="panel"><h3>📋 Desempeño de Oficiales / Gestores de Crédito (${h(scopeLbl)}) — <small>${h(rango.etiquetaCorta)}</small></h3><div class="table-wrap"><table class="table"><thead><tr><th>Oficial / Gestor</th><th>Sucursal</th><th>Asignados</th><th>Desembolsados</th><th>Monto Colocado</th></tr></thead><tbody>
+        ${gestoresList.map((x) => `<tr><td><b>${h(x.nombre)}</b></td><td>${h(x.sucursal)}</td><td class="tnum">${x.total}</td><td class="tnum"><b>${x.desembolsado}</b></td><td class="money">${money(x.monto)}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
+      <div class="panel">
+        <h3>📞 Trazabilidad Call Center Directo (${h(scopeLbl)} · Unificado con Google Sheets)</h3>
+        <section class="kpis four" style="margin-top:8px">
+          <div class="kpi"><b>${m.callCenterDirecto.total}</b><span>Total Directos CC</span></div>
+          <div class="kpi amber"><b>${m.callCenterDirecto.sinDistribuir}</b><span>Por distribuir (Gerencia)</span></div>
+          <div class="kpi blue"><b>${m.callCenterDirecto.porEstado.seguimiento || 0}</b><span>En seguimiento</span></div>
+          <div class="kpi green"><b>${m.callCenterDirecto.desembolsados} (${money(m.callCenterDirecto.montoDesembolsado)})</b><span>Desembolsados CC</span></div>
+        </section>
+        ${m.callCenterDirecto.total || m.callCenterDirecto.desembolsados ? `<div class="cols two">
+          <div class="table-wrap"><table class="table">
+            <thead><tr><th>Sucursal (CC Directo)</th><th>Total</th><th>Pend.</th><th>Seguim.</th><th>Desemb.</th><th>Monto</th></tr></thead>
+            <tbody>${Object.entries(m.callCenterDirecto.porSucursal).sort((a, b) => b[1].total - a[1].total).map(([s, x]) => `<tr><td><b>${h(s)}</b></td><td class="tnum">${x.total}</td><td class="tnum">${x.pendientes}</td><td class="tnum">${x.seguimiento}</td><td class="tnum">${x.desembolsado}</td><td class="money">${money(x.monto)}</td></tr>`).join('')}</tbody>
+          </table></div>
+          <div class="table-wrap"><table class="table">
+            <thead><tr><th>Agente Call Center</th><th>Captados</th><th>Seguim.</th><th>Desemb.</th><th>Deneg.</th><th>Monto</th></tr></thead>
+            <tbody>${Object.values(m.callCenterDirecto.porAgente).sort((a, b) => b.total - a.total).map((x) => `<tr><td><b>${h(x.nombre)}</b></td><td class="tnum">${x.total}</td><td class="tnum">${x.seguimiento}</td><td class="tnum">${x.desembolsado}</td><td class="tnum">${x.descartado}</td><td class="money">${money(x.monto)}</td></tr>`).join('')}</tbody>
+          </table></div>
+        </div>` : `<p class="hint" style="margin-top:8px">Sin casos directos de Call Center en ${h(rango.etiquetaCorta)}.</p>`}
+      </div>`;
+  }
+
+  function vistaProspectosEjecutivos() {
+    const rango = getPeriodoActivo();
+    const filtrados = filtrar(S.prospectos);
+    const titulo = ui.f.sucursal
+      ? `Pipeline — Sucursal ${ui.f.sucursal} (${filtrados.length} en ${rango.etiquetaCorta})`
+      : `Pipeline Global (${filtrados.length} en ${rango.etiquetaCorta})`;
+    return `${barraPeriodoHTML(S.prospectos)}
+      <div class="toolbar-row"><h3 style="margin:0">${h(titulo)}</h3>${viewSwitcherHTML()}</div>
+      ${filtrosHTML()}
+      <div id="list">${prospectosViewHTML(filtrados)}</div>`;
+  }
+
+  function vistaSupervisor(u) {
+    const tab = tabActual('sup', 'metricas');
+    const rango = getPeriodoActivo();
+    const prosPeriodo = C.filtrarPorPeriodo(S.prospectos, rango, { campo: 'creado' });
+    const nav = tabs('sup', [
+      ['metricas', '📊 Métricas y Sucursales'],
+      ['prospectos', '📋 Prospectos', prosPeriodo.length],
+    ]);
+    const body = tab === 'prospectos'
+      ? vistaProspectosEjecutivos()
+      : vistaMetricasEjecutivas(u);
+    return nav + body;
+  }
+
   function vistaAdmin(u) {
     const tab = tabActual('adm', 'metricas');
     const rango = getPeriodoActivo();
@@ -1624,54 +1827,9 @@
     ]);
     let body = '';
     if (tab === 'metricas') {
-      const m = C.metricas(S, { periodo: rango, incluirComparativo: true, granularidad: ui.periodo.granularidad || 'auto' });
-      const cmp = m.comparativo;
-      const max = Math.max(1, ...Object.values(m.porEstado));
-      body = `${barraPeriodoHTML(S.prospectos)}
-        <section class="kpis four">
-          <div class="kpi"><b>${m.total}</b><span>Prospectos captados</span>${cmp ? deltaHTML(cmp.deltaTotal, cmp.etiqueta) : ''}</div>
-          <div class="kpi green"><b>${m.desembolsados}</b><span>Desembolsados</span>${cmp ? deltaHTML(cmp.deltaDesembolsados, cmp.etiqueta) : ''}${m.desembolsosArrastre ? `<small class="kpi-sub">+${m.desembolsosArrastre} de mes anterior</small>` : ''}</div>
-          <div class="kpi blue"><b>${m.tasaCierrePeriodo}%</b><span>Conversión período</span><small class="kpi-sub">${m.calificados} calificados</small></div>
-          <div class="kpi lime"><b>${money(m.montoColocado)}</b><span>Monto colocado</span>${cmp ? deltaHTML(cmp.deltaMonto, cmp.etiqueta, true) : ''}</div>
-        </section>
-        ${panelMetricasFechaHTML(S.prospectos, { titulo: '📈 Avance Global por Fecha y Cantidades', showAgentTable: true, currentUser: u })}
-        <div class="cols two">
-          <div class="panel"><h3>Embudo por estado — <small>${h(rango.etiquetaCorta)}</small></h3>${C.ESTADOS.map((e) => `<div class="hbar"><span>${h(est(e))}</span><div><i class="b-${SEM[e]}" style="width:${(m.porEstado[e] / max) * 100}%"></i></div><b class="tnum">${m.porEstado[e]}</b></div>`).join('')}</div>
-          <div class="panel">
-            <h3>Por Tipo de Crédito y Canal</h3>
-            ${Object.entries(m.porTipoCredito || {}).map(([k, v]) => `<div class="hbar"><span>${h(k)}</span><div><i class="b-blue" style="width:${(v / Math.max(1, m.total)) * 100}%"></i></div><b class="tnum">${v}</b></div>`).join('') || '<p class="hint">Sin registros en este período.</p>'}
-            <hr style="border:0;border-top:1px solid var(--line);margin:10px 0">
-            ${Object.entries(m.porPlataforma || {}).map(([k, v]) => `<div class="hbar"><span>${h(k)}</span><div><i class="b-green" style="width:${(v / Math.max(1, m.total)) * 100}%"></i></div><b class="tnum">${v}</b></div>`).join('')}
-          </div>
-        </div>
-        <div class="panel"><h3>Por sucursal — <small>${h(rango.etiquetaCorta)}</small></h3><div class="table-wrap"><table class="table"><thead><tr><th>Sucursal</th><th>Correo Gerencia</th><th>Prospectos</th><th>Desembolsados</th><th>Monto</th></tr></thead><tbody>
-          ${Object.entries(m.porSucursal).sort((a, b) => b[1].total - a[1].total || b[1].monto - a[1].monto).map(([s, x]) => `<tr><td><b>${h(s)}</b></td><td><small>${h((S.config.emailsGerentes && S.config.emailsGerentes[s]) || '—')}</small></td><td class="tnum">${x.total}</td><td class="tnum">${x.desembolsado}</td><td class="money">${money(x.monto)}</td></tr>`).join('') || '<tr><td colspan="5">Sin registros en este período.</td></tr>'}</tbody></table></div></div>
-        <div class="panel"><h3>Ranking de promotores (comisión por origen) — <small>${h(rango.etiquetaCorta)}</small></h3><div class="table-wrap"><table class="table"><thead><tr><th>Promotor</th><th>Sucursal</th><th>Captados</th><th>Desembolsados</th><th>Monto</th></tr></thead><tbody>
-          ${Object.values(m.porPromotor).sort((a, b) => b.monto - a.monto || b.total - a.total).map((x) => `<tr><td>${originBadge({ promotor_nombre: x.nombre, sucursal: x.sucursal }, false)}</td><td>${h(x.sucursal)}</td><td class="tnum">${x.total}</td><td class="tnum">${x.desembolsado}</td><td class="money">${money(x.monto)}</td></tr>`).join('') || '<tr><td colspan="5">Sin actividad de promotores en este período.</td></tr>'}</tbody></table></div></div>
-        <div class="panel">
-          <h3>📞 Trazabilidad Call Center Directo (Unificado con Google Sheets · Distribución por Gerencia)</h3>
-          <section class="kpis four" style="margin-top:8px">
-            <div class="kpi"><b>${m.callCenterDirecto.total}</b><span>Total Directos CC</span></div>
-            <div class="kpi amber"><b>${m.callCenterDirecto.sinDistribuir}</b><span>Por distribuir (Gerencia)</span></div>
-            <div class="kpi blue"><b>${m.callCenterDirecto.porEstado.seguimiento || 0}</b><span>En seguimiento</span></div>
-            <div class="kpi green"><b>${m.callCenterDirecto.desembolsados} (${money(m.callCenterDirecto.montoDesembolsado)})</b><span>Desembolsados CC</span></div>
-          </section>
-          ${m.callCenterDirecto.total || m.callCenterDirecto.desembolsados ? `<div class="cols two">
-            <div class="table-wrap"><table class="table">
-              <thead><tr><th>Sucursal (CC Directo)</th><th>Total</th><th>Pend.</th><th>Seguim.</th><th>Desemb.</th><th>Monto</th></tr></thead>
-              <tbody>${Object.entries(m.callCenterDirecto.porSucursal).sort((a, b) => b[1].total - a[1].total).map(([s, x]) => `<tr><td><b>${h(s)}</b></td><td class="tnum">${x.total}</td><td class="tnum">${x.pendientes}</td><td class="tnum">${x.seguimiento}</td><td class="tnum">${x.desembolsado}</td><td class="money">${money(x.monto)}</td></tr>`).join('')}</tbody>
-            </table></div>
-            <div class="table-wrap"><table class="table">
-              <thead><tr><th>Agente Call Center</th><th>Captados</th><th>Seguim.</th><th>Desemb.</th><th>Deneg.</th><th>Monto</th></tr></thead>
-              <tbody>${Object.values(m.callCenterDirecto.porAgente).sort((a, b) => b.total - a.total).map((x) => `<tr><td><b>${h(x.nombre)}</b></td><td class="tnum">${x.total}</td><td class="tnum">${x.seguimiento}</td><td class="tnum">${x.desembolsado}</td><td class="tnum">${x.descartado}</td><td class="money">${money(x.monto)}</td></tr>`).join('')}</tbody>
-            </table></div>
-          </div>` : `<p class="hint" style="margin-top:8px">Sin casos directos de Call Center en ${h(rango.etiquetaCorta)}.</p>`}
-        </div>`;
+      body = vistaMetricasEjecutivas(u);
     } else if (tab === 'prospectos') {
-      body = `${barraPeriodoHTML(S.prospectos)}
-        <div class="toolbar-row"><h3 style="margin:0">Pipeline Global (${prosPeriodo.length} en ${h(rango.etiquetaCorta)})</h3>${viewSwitcherHTML()}</div>
-        ${filtrosHTML()}
-        <div id="list">${prospectosViewHTML(filtrar(S.prospectos))}</div>`;
+      body = vistaProspectosEjecutivos();
     } else if (tab === 'usuarios') {
       const usuariosFiltrados = filtrarUsuarios();
       body = `<div class="panel">
@@ -1872,6 +2030,7 @@
           <button class="btn primary block" type="submit">Guardar cambios</button>
         </form>`;
     } else if (m.type === 'usuario') {
+      if (u.rol !== 'admin') { ui.modal = null; return ''; }
       const x = m.id ? user(m.id) : { nombre: '', rol: 'promotor', sucursal: S.config.sucursales[0], username: '', password: '', email: '' };
       inner = `<h2>${m.id ? 'Editar' : 'Nuevo'} usuario y credenciales</h2>
         <form class="form" data-form="usuario" data-id="${m.id || ''}">
@@ -1972,6 +2131,13 @@
         ['todos', '🕒', 'Historial', mios.length],
         ['metricas', '📈', 'Métricas'],
       ];
+    } else if (u.rol === 'supervisor') {
+      key = 'sup';
+      const cntPeriodo = C.filtrarPorPeriodo(S.prospectos, rango, { campo: 'creado' }).length;
+      items = [
+        ['metricas', '📊', 'Métricas'],
+        ['prospectos', '📋', 'Prospectos', cntPeriodo],
+      ];
     } else if (u.rol === 'admin') {
       key = 'adm';
       const cntPeriodo = C.filtrarPorPeriodo(S.prospectos, rango, { campo: 'creado' }).length;
@@ -2041,7 +2207,7 @@
     if (!u) {
       $('#app').innerHTML = vistaLogin();
     } else {
-      const vistas = { promotor: vistaPromotor, callcenter: vistaCallCenter, gerente: vistaGerente, gestor: vistaGestor, admin: vistaAdmin };
+      const vistas = { promotor: vistaPromotor, callcenter: vistaCallCenter, gerente: vistaGerente, gestor: vistaGestor, supervisor: vistaSupervisor, admin: vistaAdmin };
       $('#app').innerHTML = `<div class="who">
         <span>${h(C.ROLES[u.rol])} · <b>${h(u.nombre)}</b> (<code>${h(u.username)}</code>) · ${h(u.sucursal)}</span>
         <small>${ui.db.tursoConnected ? '☁️ Turso Cloud' : '💾 Local'}${ui.db.lastSync ? ' · ' + ui.db.lastSync : ''}</small>
@@ -2220,17 +2386,32 @@
           render();
         }
         break;
+      case 'metrica-sucursal':
+        ui.sucursalMetrica = el.dataset.val || '';
+        render();
+        break;
+      case 'ir-prospectos-sucursal':
+        ui.f = Object.assign({}, ui.f, { sucursal: el.dataset.val || '', estado: '', origen: '', tipoCredito: '', plataforma: '', q: '' });
+        if (u && (u.rol === 'admin' || u.rol === 'supervisor')) {
+          ui.tab[u.rol === 'supervisor' ? 'sup' : 'adm'] = 'prospectos';
+        }
+        render();
+        break;
       case 'exportar-metricas-csv': {
         if (!u) break;
         let base = u.rol === 'admin' ? S.prospectos : C.visibles(S, u);
+        if ((u.rol === 'admin' || u.rol === 'supervisor') && ui.sucursalMetrica) {
+          base = base.filter((p) => p.sucursal === ui.sucursalMetrica);
+        }
         if (u.rol === 'gerente' && ui.gerOrigen) {
           base = base.filter((p) => (ui.gerOrigen === 'callcenter_directo' ? C.esCallCenterDirecto(p) : !C.esCallCenterDirecto(p)));
         }
         const rango = getPeriodoActivo();
         const ser = C.seriesTemporales(base, { periodo: rango, granularidad: ui.periodo.granularidad || 'auto' });
         const rows = ser.items.map((x) => [x.clave, x.etiqueta, x.captados, x.calificados, x.seguimiento, x.desembolsados, x.descartados, `${x.conversion}%`, x.montoSolicitado, x.montoDesembolsado]);
-        downloadCSV(`Metricas_${rango.tipo}_${rango.mes || rango.desde || 'historico'}.csv`, ['Clave', 'Período', 'Captados', 'Pescados / Calificados', 'En Seguimiento', 'Desembolsados', 'Descartados', 'Conversión', 'Monto Solicitado (C$)', 'Monto Colocado (C$)'], rows);
-        toast(`Métricas CSV (${rango.etiquetaCorta}) descargadas.`, 'ok');
+        const sucSlug = (u.rol === 'admin' || u.rol === 'supervisor') && ui.sucursalMetrica ? '_' + C.normUser(ui.sucursalMetrica) : '';
+        downloadCSV(`Metricas${sucSlug}_${rango.tipo}_${rango.mes || rango.desde || 'historico'}.csv`, ['Clave', 'Período', 'Captados', 'Pescados / Calificados', 'En Seguimiento', 'Desembolsados', 'Descartados', 'Conversión', 'Monto Solicitado (C$)', 'Monto Colocado (C$)'], rows);
+        toast(`Métricas CSV (${rango.etiquetaCorta}${sucSlug ? ' · ' + ui.sucursalMetrica : ''}) descargadas.`, 'ok');
         break;
       }
       case 'cc-modo':
@@ -2508,6 +2689,7 @@
       }
       render();
     }
+    else if (t.dataset.change === 'metrica-sucursal') { ui.sucursalMetrica = t.value || ''; render(); }
     else if (t.dataset.change === 'user-role') { ui.userRoleFilter = t.value; render(); }
     else if (t.dataset.change === 'user-branch') { ui.userBranchFilter = t.value; render(); }
     else if (t.dataset.change === 'csv-file' && t.files && t.files[0]) {
@@ -2937,7 +3119,7 @@
   });
 
   if ('serviceWorker' in navigator && isHttp()) {
-    navigator.serviceWorker.register('sw.js?v=12', { updateViaCache: 'none' }).then((reg) => { try { reg.update(); } catch {} }).catch(() => {});
+    navigator.serviceWorker.register('sw.js?v=13', { updateViaCache: 'none' }).then((reg) => { try { reg.update(); } catch {} }).catch(() => {});
   }
 
   render();

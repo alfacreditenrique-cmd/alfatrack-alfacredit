@@ -254,8 +254,13 @@ function readLocalStore() {
   try {
     if (fs.existsSync(fp)) {
       const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      if (raw && raw.state) return { state: upgradeState(raw.state), backups: raw.backups || [], rev: Number(raw.rev || 1) };
-      if (raw && raw.version === 1) return { state: upgradeState(raw), backups: [], rev: 1 };
+      if (raw && raw.state) {
+        const before = JSON.stringify({ u: raw.state.usuarios || [], v5: Boolean(raw.state.supervisorsV5) });
+        const upgraded = upgradeState(raw.state);
+        const after = JSON.stringify({ u: upgraded.usuarios || [], v5: Boolean(upgraded.supervisorsV5) });
+        return { state: upgraded, backups: raw.backups || [], rev: Number(raw.rev || 1), migrated: before !== after };
+      }
+      if (raw && raw.version === 1) return { state: upgradeState(raw), backups: [], rev: 1, migrated: true };
     }
   } catch {}
   return null;
@@ -498,10 +503,16 @@ async function getState() {
         try {
           const rawState = JSON.parse(parsed.rows[0].payload_json);
           let rev = Number(parsed.rows[0].version || 1);
+          const prevIds = new Set((rawState.usuarios || []).map((u) => u.id));
+          const hadFlagV5 = Boolean(rawState.supervisorsV5);
           const beforeStr = JSON.stringify(rawState.usuarios || []);
           const s = upgradeState(rawState);
-          if (JSON.stringify(s.usuarios) !== beforeStr) {
-            const upRes = await syncStateToTurso(s);
+          const usersChanged = JSON.stringify(s.usuarios) !== beforeStr;
+          if (usersChanged || !hadFlagV5) {
+            const removedAny = [...prevIds].some((id) => !s.usuarios.some((u) => u.id === id));
+            const upRes = removedAny
+              ? await syncStateToTurso(s)
+              : await persistDeltaToTurso(s, { usuarios: s.usuarios.filter((u) => !prevIds.has(u.id)) }, rev);
             if (upRes && upRes.ok) rev += 1;
           }
           writeLocalStore(s, undefined, rev);
@@ -517,7 +528,10 @@ async function getState() {
   }
 
   const local = readLocalStore();
-  if (local) return { state: local.state, source: 'local', latencyMs: 1, rev: local.rev || 1 };
+  if (local) {
+    if (local.migrated) writeLocalStore(local.state, local.backups, local.rev);
+    return { state: local.state, source: 'local', latencyMs: 1, rev: local.rev || 1 };
+  }
   const seeded = upgradeState(Core.seed());
   const rev = writeLocalStore(seeded, [], 1);
   return { state: seeded, source: 'local-seeded', latencyMs: 1, rev };
