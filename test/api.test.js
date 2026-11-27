@@ -862,3 +862,129 @@ test('Supervisor General API (Yesser & Bayardo): sees all branches without secre
   assert.strictEqual(afterDisk.state.supervisorsV5, true, 'v5 migration must be persisted to local store on disk');
   assert.strictEqual(afterDisk.state.usuarios.length, 81);
 });
+
+test('SQL security hardening, token revocation on password reset, and Production Clean Start (limpiarProduccion) with auto-backup', async () => {
+  const admin = await login('admin', 'admin123');
+  const yesser = await login('yesser.garcia', 'yesser123');
+  const wendy = await login('wendy.perez', 'wendy123');
+
+  // 1. Multi-line SQL injection & writable PRAGMA blocked in /api/db/query
+  const mlSql = await api('/api/db/query', {
+    token: admin.token,
+    body: { sql: 'SELECT username FROM alfatrack_usuarios LIMIT 1;\nSELECT * FROM alfatrack_backups' },
+  });
+  assert.strictEqual(mlSql.status, 400, 'multi-line stacked SQL statements must be rejected');
+
+  const writePragma = await api('/api/db/query', {
+    token: admin.token,
+    body: { sql: 'PRAGMA writable_schema = 1' },
+  });
+  assert.strictEqual(writePragma.status, 400, 'writable PRAGMA assignment must be rejected');
+
+  const fnWritePragma = await api('/api/db/query', {
+    token: admin.token,
+    body: { sql: 'PRAGMA writable_schema(1)' },
+  });
+  assert.strictEqual(fnWritePragma.status, 400, 'function-call writable PRAGMA must be rejected');
+
+  const commentBypass1 = await api('/api/db/query', {
+    token: admin.token,
+    body: { sql: "SELECT * FROM alfatrack_usuarios WHERE id = '--'; DROP TABLE alfatrack_usuarios;" },
+  });
+  assert.strictEqual(commentBypass1.status, 400, 'comment-in-string SQL injection bypass must be rejected');
+
+  const commentBypass2 = await api('/api/db/query', {
+    token: admin.token,
+    body: { sql: "SELECT '/*'; DROP TABLE alfatrack_usuarios; -- */" },
+  });
+  assert.strictEqual(commentBypass2.status, 400, 'block-comment SQL injection bypass must be rejected');
+
+  const readPragma = await api('/api/db/query', {
+    token: admin.token,
+    body: { sql: 'PRAGMA table_info(alfatrack_prospectos)' },
+  });
+  assert.strictEqual(readPragma.status, 200, 'read-only PRAGMA table_info must succeed');
+  assert.ok(readPragma.data.rows.length >= 5);
+
+  // Oversized (>4MB) /api/db/backup import returns 413
+  const oversizedBackupRes = await fetch(`${baseUrl}/api/db/backup`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+    body: JSON.stringify({ action: 'import', state: { usuarios: [], prospectos: [], pad: 'X'.repeat(4 * 1024 * 1024 + 50000) } }),
+  });
+  assert.strictEqual(oversizedBackupRes.status, 413, 'oversized /api/db/backup import must return 413');
+
+  // 2. Session token revocation when Admin resets another user's password + seamless token rotation on self password change
+  const wendySelfChg = await api('/api/mutate', {
+    token: wendy.token,
+    body: { action: 'cambiarPassword', payload: { targetUserId: wendy.usuario.id, passwordActual: 'wendy123', passwordNueva: 'wendySelf2026' } },
+  });
+  assert.strictEqual(wendySelfChg.status, 200);
+  assert.ok(wendySelfChg.data.token, 'self password change via /api/mutate returns rotated token');
+  assert.strictEqual((await api('/api/state', { token: wendy.token })).status, 401, 'old token before password change is revoked');
+  assert.strictEqual((await api('/api/state', { token: wendySelfChg.data.token })).status, 200, 'rotated token works seamlessly');
+
+  // Admin resets Wendy back to wendy123 -> Wendy's active session token is immediately revoked
+  const adminResetWendy = await api('/api/auth/password', {
+    token: admin.token,
+    body: { targetUserId: wendy.usuario.id, passwordActual: '', passwordNueva: 'wendy123' },
+  });
+  assert.strictEqual(adminResetWendy.status, 200);
+  assert.strictEqual((await api('/api/state', { token: wendySelfChg.data.token })).status, 401, 'admin password reset immediately revokes user session');
+
+  // 3. Production Clean Start (limpiarProduccion): auth guards, confirmation guard, auto-backup, 0 prospects, empty table columns, and 1-click restore
+  assert.strictEqual((await api('/api/mutate', { body: { action: 'limpiarProduccion', payload: { confirmacion: 'PRODUCCION' } } })).status, 401);
+  assert.strictEqual((await api('/api/mutate', { token: yesser.token, body: { action: 'limpiarProduccion', payload: { confirmacion: 'PRODUCCION' } } })).status, 403);
+  assert.strictEqual((await api('/api/mutate', { token: admin.token, body: { action: 'limpiarProduccion', payload: { confirmacion: 'NO' } } })).status, 400);
+
+  const prosBeforeClean = (await api('/api/state', { token: admin.token })).data.state.prospectos.length;
+  assert.ok(prosBeforeClean > 0);
+
+  const cleanRes = await api('/api/mutate', {
+    token: admin.token,
+    body: { action: 'limpiarProduccion', payload: { confirmacion: 'PRODUCCION' } },
+  });
+  assert.strictEqual(cleanRes.status, 200, JSON.stringify(cleanRes.data));
+  assert.strictEqual(cleanRes.data.state.prospectos.length, 0);
+  assert.strictEqual(cleanRes.data.state.notificaciones.length, 0);
+  assert.ok(cleanRes.data.state.usuarios.length >= 81, 'all collaborators preserved');
+  assert.ok(cleanRes.data.result.backup && cleanRes.data.result.backup.id, 'automatic pre-clean backup created');
+
+  // Empty prospectos table still returns valid column metadata for SQL explorer
+  const emptyTbl = await api('/api/db/table?name=alfatrack_prospectos&limit=50', { token: admin.token });
+  assert.strictEqual(emptyTbl.status, 200);
+  assert.strictEqual(emptyTbl.data.rows.length, 0);
+  assert.ok(emptyTbl.data.columns.includes('nombre') && emptyTbl.data.columns.includes('estado'));
+
+  // Restore pre-clean auto-backup so subsequent manual inspection or tests have full state if needed
+  // First change Admin's password to verify backup restore rotates Admin's token instead of locking Admin out with 401
+  const admPwdChg = await api('/api/auth/password', {
+    token: admin.token,
+    body: { targetUserId: admin.usuario.id, passwordActual: 'admin123', passwordNueva: 'adminTemp2026!' },
+  });
+  assert.strictEqual(admPwdChg.status, 200);
+  assert.ok(admPwdChg.data.token);
+  const restorePreClean = await api('/api/db/backup', {
+    token: admPwdChg.data.token,
+    body: { action: 'restore', backupId: cleanRes.data.result.backup.id },
+  });
+  assert.strictEqual(restorePreClean.status, 200);
+  assert.ok(restorePreClean.data.token, 'backup restore must rotate self token when password hash reverts');
+  assert.strictEqual(restorePreClean.data.state.prospectos.length, prosBeforeClean);
+  assert.strictEqual((await api('/api/state', { token: restorePreClean.data.token })).status, 200, 'rotated token after restore stays authenticated');
+
+  // Verify reset also rotates self token cleanly when admin password differed from seed
+  const admPwdChg2 = await api('/api/auth/password', {
+    token: restorePreClean.data.token,
+    body: { targetUserId: admin.usuario.id, passwordActual: 'admin123', passwordNueva: 'adminTemp2026B!' },
+  });
+  assert.strictEqual(admPwdChg2.status, 200);
+  const resetAfterPwd = await api('/api/mutate', {
+    token: admPwdChg2.data.token,
+    body: { action: 'reset', payload: {} },
+  });
+  assert.strictEqual(resetAfterPwd.status, 200);
+  assert.ok(resetAfterPwd.data.token, 'reset must rotate self token when password hash reverts to seed');
+  assert.strictEqual((await api('/api/state', { token: resetAfterPwd.data.token })).status, 200, 'rotated token after reset stays authenticated');
+});
+

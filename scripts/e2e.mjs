@@ -43,6 +43,7 @@ async function shot(name, w, hgt, mobile) {
 
 // in-page async helpers
 const H = `
+window.confirm = () => true;
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const waitFor=async(fn, timeout=8000)=>{
   const t0=Date.now();
@@ -85,7 +86,7 @@ try {
   await ev(`localStorage.clear(); location.reload();`).catch(() => {}); await sleep(1200);
 
   // auto-accept confirm dialogs
-  ws.addEventListener('message', (m) => { const d = JSON.parse(m.data); if (d.method === 'Page.javascriptDialogOpening') send('Page.handleJavaScriptDialog', { accept: true }); });
+  ws.addEventListener('message', (m) => { const d = JSON.parse(m.data); if (d.method === 'Page.javascriptDialogOpening') send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {}); });
 
   await shot('01-login-clean', 390, 844, true);
 
@@ -571,6 +572,129 @@ try {
   assert.ok(r.noDbManager && r.supMobileTabs && r.noHorizOverflow, JSON.stringify(r));
   await shot('13-supervisor-mobile-dark', 390, 844, true);
   await ev(H + `if (document.documentElement.dataset.theme === 'dark') click('[data-action=toggle-theme]');`);
+
+  // 14. Production Clean-Start (Empezar en Limpio) + Isolated DEV Demo Sandbox (multi-role, live simulator, 0 writes to real DB, mobile/dark check, backup restore)
+  await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await send('Page.navigate', { url: targetUrl }); await sleep(900);
+  r = await ev(H + `
+    await loginAs('admin', 'admin123');
+    const hasCmdBar = !!$('.admin-cmd-bar') && !!$('[data-action=modal-produccion]') && !!$('[data-action=demo-toggle]');
+    const hasTopDevBtn = !!$('.top-dev-btn');
+
+    // 14a. Open Empezar en Limpio modal, verify confirmation safety gate, and execute clean start
+    click('[data-action=modal-produccion]');
+    await waitFor(() => !!$('form[data-form=produccion-limpia]'));
+    const fProd = $('form[data-form=produccion-limpia]');
+    const disabledInitially = fProd.querySelector('#btn-confirm-prod').disabled === true;
+    set(fProd.confirmacion, 'NO');
+    const disabledWrongWord = fProd.querySelector('#btn-confirm-prod').disabled === true;
+    set(fProd.confirmacion, 'producción');
+    const enabledRightWord = fProd.querySelector('#btn-confirm-prod').disabled === false;
+    fProd.requestSubmit();
+    await waitFor(() => !$('.modal') && $('.admin-cmd-bar')?.textContent.includes('PRODUCCIÓN EN LIMPIO'));
+
+    // Verify 0 prospects, empty SQL explorer message, no dead # link in Auditoría, and auto-backup created
+    click('.tabs button', 'Base de Datos');
+    await waitFor(() => $('#app').textContent.includes('Auto-respaldo previo a Inicio en Limpio'));
+    const prosBtn = $$('[data-action=db-ver-tabla]').find(b => b.dataset.table === 'alfatrack_prospectos');
+    prosBtn.click();
+    await waitFor(() => $('#app').textContent.includes('Esta tabla está limpia (0 registros)'));
+    const emptyTableClean = true;
+
+    click('.tabs button', 'Auditoría');
+    const hashBefore = location.hash;
+    const noDeadHashLinks = $$('#app .timeline a[href="#"]').length === 0;
+
+    // 14b. Activate DEV Demo Sandbox while real DB is at 0 prospects
+    click('[data-action=demo-toggle]');
+    await waitFor(() => !!$('.demo-dock-wrap'));
+    click('[data-action=periodo-tipo][data-val=todo]');
+    const demoProsCount = Number($('.kpis .kpi b')?.textContent || '0');
+
+    // Switch across all 6 roles inside Demo Sandbox + simulate live case + create demo prospect
+    const rolesVisited = [];
+    for (const rk of ['promotor', 'callcenter', 'gerente', 'gestor', 'supervisor', 'admin']) {
+      $('.demo-role-pill[data-val="' + rk + '"]').click();
+      rolesVisited.push($('.who')?.textContent || '');
+    }
+    // Simulate a live case as Call Center & register a lead as Promotor inside Sandbox
+    $('.demo-role-pill[data-val="callcenter"]').click();
+    click('[data-action=demo-simular]');
+    $('.demo-role-pill[data-val="promotor"]').click();
+    click('.tabs button', 'Registrar');
+    const fNewDemo = $('form[data-form=nuevo]');
+    set(fNewDemo.nombre, 'Cliente Exclusivo Sandbox Demo');
+    set(fNewDemo.telefono, '89445566');
+    set(fNewDemo.monto, '19000');
+    set(fNewDemo.negocio, 'Pulpería');
+    fNewDemo.requestSubmit();
+    await waitFor(() => !!cardOf('Cliente Exclusivo Sandbox Demo'));
+    const createdInDemo = true;
+
+    // Create a temporary Demo user, switch to it in the Demo Dock selector, and click Reiniciar Demo
+    // (must fall back to active Demo Admin cleanly without kicking out to Login screen)
+    $('.demo-role-pill[data-val="admin"]').click();
+    click('.tabs button', 'Usuarios');
+    click('[data-action=usuario]', 'Nuevo usuario');
+    const fDemoUsr = $('form[data-form=usuario]');
+    set(fDemoUsr.nombre, 'Temporal Demo Reset');
+    set(fDemoUsr.sucursal, 'Managua');
+    fDemoUsr.requestSubmit();
+    await waitFor(() => !$('.modal') && $('.demo-user-select')?.textContent.includes('Temporal Demo Reset'));
+    const selDemoUsr = $('.demo-user-select');
+    const tempOpt = Array.from(selDemoUsr.options).find(o => o.textContent.includes('Temporal Demo Reset'));
+    selDemoUsr.value = tempOpt.value;
+    selDemoUsr.dispatchEvent(new Event('change', { bubbles: true }));
+    const switchedToTempDemoUser = $('.who')?.textContent.includes('Temporal Demo Reset');
+
+    // Test Reiniciar Demo button while impersonating the temporary user
+    click('[data-action=demo-reset]');
+    const stayedInDemoAfterReset = !!$('.demo-dock-wrap') && !$('form[data-form=login]');
+    const resetClearedCustomDemoLead = !cardOf('Cliente Exclusivo Sandbox Demo');
+
+    // Test Demo SQL console rejects comment-in-string injection bypass
+    click('.tabs button', 'Base de Datos');
+    const demoSqlForm = $('form[data-form=db-sql]');
+    set(demoSqlForm.sql, "SELECT * FROM alfatrack_usuarios WHERE id = '--'; DROP TABLE alfatrack_usuarios;");
+    demoSqlForm.requestSubmit();
+    await waitFor(() => $('#app .alert')?.textContent.includes('Comentarios SQL'));
+    const demoSqlBlockedCommentBypass = true;
+
+    return {
+      hasCmdBar, hasTopDevBtn, disabledInitially, disabledWrongWord, enabledRightWord,
+      emptyTableClean, hashBefore, noDeadHashLinks,
+      demoProsCount, rolesCount: rolesVisited.length, createdInDemo,
+      switchedToTempDemoUser, stayedInDemoAfterReset, resetClearedCustomDemoLead, demoSqlBlockedCommentBypass,
+    };`);
+  assert.ok(
+    r.hasCmdBar && r.hasTopDevBtn && r.disabledInitially && r.disabledWrongWord && r.enabledRightWord &&
+    r.emptyTableClean && r.noDeadHashLinks && r.demoProsCount >= 15 && r.rolesCount === 6 &&
+    r.createdInDemo && r.switchedToTempDemoUser && r.stayedInDemoAfterReset && r.resetClearedCustomDemoLead && r.demoSqlBlockedCommentBypass,
+    JSON.stringify(r)
+  );
+  await shot('14-demo-sandbox-desktop', 1280, 900, false);
+
+  // Verify Demo Sandbox mobile 390px + dark mode has zero horizontal overflow, then exit Demo Mode and verify real DB STILL has 0 prospects!
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await sleep(200);
+  r = await ev(H + `
+    if (document.documentElement.dataset.theme !== 'dark') click('[data-action=toggle-theme]');
+    const demoMobileNoOverflow = document.documentElement.scrollWidth <= window.innerWidth + 1;
+    click('[data-action=toggle-theme]');
+    click('[data-action=demo-exit]');
+    await waitFor(() => !$('.demo-dock-wrap') && $('.admin-cmd-bar')?.textContent.includes('PRODUCCIÓN EN LIMPIO'));
+    const tok = localStorage.getItem('alfatrack_token');
+    const srvRes = await (await fetch('/api/state', { headers: { Authorization: 'Bearer ' + tok } })).json();
+    const realDbZeroProspects = srvRes.ok && srvRes.state.prospectos.length === 0 && srvRes.state.usuarios.length >= 81;
+
+    // Restore pre-clean auto-backup to verify 1-click recovery works 100%
+    click('.tabs button', 'Base de Datos');
+    await waitFor(() => !!$('[data-action=db-restore-backup]'));
+    $('[data-action=db-restore-backup]').click();
+    await waitFor(() => toasts().some(t => t.includes('restaurada con éxito')));
+    const srvAfterRestore = await (await fetch('/api/state', { headers: { Authorization: 'Bearer ' + tok } })).json();
+    return { demoMobileNoOverflow, realDbZeroProspects, restoredProspects: srvAfterRestore.state.prospectos.length };`);
+  assert.ok(r.demoMobileNoOverflow && r.realDbZeroProspects && r.restoredProspects >= 10, JSON.stringify(r));
 
   assert.deepStrictEqual(errors, [], 'no console errors');
   console.log('E2E OK');

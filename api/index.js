@@ -27,11 +27,29 @@ function getSessionSecret() {
     .digest('hex');
 }
 
+function pwdFingerprint(u) {
+  return crypto
+    .createHmac('sha256', getSessionSecret())
+    .update('pwd-fp:' + String((u && (u.passwordHash || u.password)) || ''))
+    .digest('base64url')
+    .slice(0, 12);
+}
+
+function rotateSelfToken(res, req, nextState, actor) {
+  if (!nextState || !Array.isArray(nextState.usuarios) || !actor) return undefined;
+  const freshSelf = nextState.usuarios.find((u) => u.id === actor.id && u.activo);
+  if (!freshSelf) return undefined;
+  const tok = signToken(freshSelf);
+  setAuthCookie(res, req, tok);
+  return tok;
+}
+
 function signToken(u) {
   const payload = {
     sub: u.id,
     usr: u.username,
     rol: u.rol,
+    ph: pwdFingerprint(u),
     iat: Date.now(),
     exp: Date.now() + TOKEN_TTL_MS,
   };
@@ -86,7 +104,9 @@ function authenticateActor(req, state) {
   const payload = verifyToken(extractToken(req));
   if (!payload) return null;
   const actor = state.usuarios.find((u) => u.id === payload.sub && u.activo);
-  return actor || null;
+  if (!actor) return null;
+  if (payload.ph && payload.ph !== pwdFingerprint(actor)) return null;
+  return actor;
 }
 
 function getIntegrationKey() {
@@ -381,11 +401,15 @@ module.exports = async function handler(req, res) {
       const actor = authenticateActor(req, state);
       if (!actor) return sendJson(res, 401, { ok: false, error: 'Sesión requerida.' });
       const telefono = parsedUrl.searchParams.get('telefono') || '';
+      const telefonoSecundario = parsedUrl.searchParams.get('telefonoSecundario') || '';
       const cedula = parsedUrl.searchParams.get('cedula') || '';
       const excluirId = parsedUrl.searchParams.get('excluirId') || '';
       const telValid = Core.validarTelefono(telefono) ? telefono : '';
+      const telSecValid = Core.validarTelefono(telefonoSecundario) ? telefonoSecundario : '';
       const cedValid = Core.normCedula(cedula).length === 14 ? cedula : '';
-      const dup = (telValid || cedValid) ? Core.buscarDuplicado(state, telValid, cedValid, excluirId || undefined) : null;
+      const dup = (telValid || telSecValid || cedValid)
+        ? Core.buscarDuplicado(state, telValid, cedValid, excluirId || undefined, telSecValid)
+        : null;
       return sendJson(res, 200, {
         ok: true,
         duplicate: dup ? { campo: dup.campo, mensaje: Core.mensajeDuplicado(dup) } : null,
@@ -411,12 +435,17 @@ module.exports = async function handler(req, res) {
         };
       });
       if (!out.ok) return sendJson(res, out.status || 400, { ok: false, error: out.error });
-      return sendJson(res, 200, {
+      let rotatedToken;
+      if (out.usuario && out.actor && out.usuario.id === out.actor.id) {
+        rotatedToken = signToken(out.usuario);
+        setAuthCookie(res, req, rotatedToken);
+      }
+      return sendJson(res, 200, Object.assign({
         ok: true,
         usuario: sanitizeUser(out.usuario, out.actor.rol === 'admin'),
         state: scopeStateForUser(out.state, out.actor),
         rev: out.rev,
-      });
+      }, rotatedToken ? { token: rotatedToken } : {}));
     }
 
     // 5. Atomic domain mutation persisted to Turso Cloud SQLite (authenticated; actor strictly from signed token)
@@ -434,12 +463,39 @@ module.exports = async function handler(req, res) {
             return sendJson(res, 403, { ok: false, error: 'Solo el administrador puede restablecer la base de datos.' });
           }
           const rst = await DB.resetState();
-          return sendJson(res, 200, {
+          const rotatedToken = rotateSelfToken(res, req, rst.state, actor);
+          return sendJson(res, 200, Object.assign({
             ok: true,
             result: { ok: true },
             state: scopeStateForUser(rst.state, actor),
             tursoSynced: rst.tursoSynced,
             rev: rst.rev,
+          }, rotatedToken ? { token: rotatedToken } : {}));
+        });
+      }
+
+      if (action === 'limpiarProduccion') {
+        return withWriteLock(async () => {
+          const { state } = await DB.getState();
+          const actor = authenticateActor(req, state);
+          if (!actor) return sendJson(res, 401, { ok: false, error: 'Sesión requerida o expirada.' });
+          if (actor.rol !== 'admin') {
+            return sendJson(res, 403, { ok: false, error: 'Solo el Administrador General puede poner el sistema en limpio para producción.' });
+          }
+          const conf = Core.sinAcentos((payload && payload.confirmacion) || '').trim().toUpperCase();
+          if (conf !== 'PRODUCCION') {
+            return sendJson(res, 400, { ok: false, error: 'Escriba la palabra PRODUCCION para confirmar el inicio limpio.' });
+          }
+          const bk = await DB.createBackup(actor, 'Auto-respaldo previo a Inicio en Limpio (Producción)');
+          const cleanRes = Core.limpiarParaProduccion(state, actor);
+          if (!cleanRes.ok) return sendJson(res, 400, cleanRes);
+          const syncInfo = await DB.saveState(state);
+          return sendJson(res, 200, {
+            ok: true,
+            result: Object.assign({}, cleanRes, { backup: bk && bk.backup ? bk.backup : null }),
+            state: scopeStateForUser(state, actor),
+            tursoSynced: Boolean(syncInfo && syncInfo.tursoSynced),
+            rev: syncInfo ? syncInfo.rev : 1,
           });
         });
       }
@@ -618,13 +674,22 @@ module.exports = async function handler(req, res) {
         }
       }
 
-      return sendJson(res, 200, {
+      let rotatedToken;
+      if ((action === 'cambiarPassword' || action === 'guardarUsuario') && finalResult && finalResult.usuario && out.actor && finalResult.usuario.id === out.actor.id) {
+        const freshSelf = finalState.usuarios.find((u) => u.id === out.actor.id);
+        if (freshSelf) {
+          rotatedToken = signToken(freshSelf);
+          setAuthCookie(res, req, rotatedToken);
+        }
+      }
+
+      return sendJson(res, 200, Object.assign({
         ok: true,
         result: finalResult,
         state: scopeStateForUser(finalState, out.actor),
         tursoSynced: finalTursoSynced,
         rev: finalRev,
-      });
+      }, rotatedToken ? { token: rotatedToken } : {}));
     }
 
     // 5b. Integration: Ingest new Call Center credit lead from Python Call Center app (idempotent, no Google Sheet echo)
@@ -728,6 +793,7 @@ module.exports = async function handler(req, res) {
     // 6. Full state sync from Admin to cloud DB (authenticated Admin only)
     if (pathname === '/api/sync' && method === 'POST') {
       const body = await readBody(req);
+      if (body && body._tooLarge) return sendJson(res, 413, { ok: false, error: 'La solicitud excede el límite de 4 MB.' });
       return withWriteLock(async () => {
         const { state: current } = await DB.getState();
         const actor = authenticateActor(req, current);
@@ -738,7 +804,8 @@ module.exports = async function handler(req, res) {
         }
         const syncInfo = await DB.saveState(body.state);
         const { state, rev } = await DB.getState();
-        return sendJson(res, 200, { ok: true, state: scopeStateForUser(state, actor), tursoSynced: syncInfo.tursoSynced, latencyMs: syncInfo.latencyMs, rev });
+        const rotatedToken = rotateSelfToken(res, req, state, actor);
+        return sendJson(res, 200, Object.assign({ ok: true, state: scopeStateForUser(state, actor), tursoSynced: syncInfo.tursoSynced, latencyMs: syncInfo.latencyMs, rev }, rotatedToken ? { token: rotatedToken } : {}));
       });
     }
 
@@ -779,6 +846,7 @@ module.exports = async function handler(req, res) {
 
     if (pathname === '/api/db/backup' && method === 'POST') {
       const body = await readBody(req);
+      if (body && body._tooLarge) return sendJson(res, 413, { ok: false, error: 'El archivo de respaldo excede el límite de 4 MB.' });
       return withWriteLock(async () => {
         const { state } = await DB.getState();
         const actor = authenticateActor(req, state);
@@ -795,7 +863,8 @@ module.exports = async function handler(req, res) {
           const rst = await DB.restoreBackup(actor, body.backupId);
           if (!rst.ok) return sendJson(res, 400, rst);
           const stats = await DB.getDbStats();
-          return sendJson(res, 200, { ok: true, state: scopeStateForUser(rst.state, actor), stats });
+          const rotatedToken = rotateSelfToken(res, req, rst.state, actor);
+          return sendJson(res, 200, Object.assign({ ok: true, state: scopeStateForUser(rst.state, actor), stats }, rotatedToken ? { token: rotatedToken } : {}));
         }
         if (body.action === 'import') {
           if (!body.state || !Array.isArray(body.state.usuarios) || !Array.isArray(body.state.prospectos)) {
@@ -805,7 +874,8 @@ module.exports = async function handler(req, res) {
           await DB.saveState(body.state);
           const { state: nextState } = await DB.getState();
           const stats = await DB.getDbStats();
-          return sendJson(res, 200, { ok: true, state: scopeStateForUser(nextState, actor), stats });
+          const rotatedToken = rotateSelfToken(res, req, nextState, actor);
+          return sendJson(res, 200, Object.assign({ ok: true, state: scopeStateForUser(nextState, actor), stats }, rotatedToken ? { token: rotatedToken } : {}));
         }
         return sendJson(res, 400, { ok: false, error: 'Acción de respaldo inválida.' });
       });

@@ -380,12 +380,17 @@
   }
 
   // ---------- duplicates ----------
-  function buscarDuplicado(s, telefono, cedula, excluirId) {
+  function buscarDuplicado(s, telefono, cedula, excluirId, telefonoSecundario) {
     const tel = soloDigitos(telefono);
+    const telSecRaw = soloDigitos(telefonoSecundario);
+    const telSec = telSecRaw && telSecRaw !== tel ? telSecRaw : '';
     const ced = normCedula(cedula);
     for (const p of s.prospectos) {
       if (p.id === excluirId) continue;
-      if (tel && soloDigitos(p.telefono) === tel) return { campo: 'teléfono', prospecto: p };
+      const pTel = soloDigitos(p.telefono);
+      const pTelSec = soloDigitos(p.telefonoSecundario);
+      if (tel && (pTel === tel || (pTelSec && pTelSec === tel))) return { campo: 'teléfono', prospecto: p };
+      if (telSec && (pTel === telSec || (pTelSec && pTelSec === telSec))) return { campo: 'teléfono secundario', prospecto: p };
       if (ced && normCedula(p.cedula) === ced) return { campo: 'cédula', prospecto: p };
     }
     return null;
@@ -407,7 +412,7 @@
     }
     if (d.cedula && normCedula(d.cedula).length !== 14) return 'Cédula inválida (debe tener 14 caracteres: 001-010190-0001A).';
     if (d.monto !== undefined && d.monto !== '' && !(Number(d.monto) > 0)) return 'El monto debe ser mayor a 0.';
-    const dup = buscarDuplicado(s, d.telefono, d.cedula, excluirId);
+    const dup = buscarDuplicado(s, d.telefono, d.cedula, excluirId, d.telefonoSecundario);
     if (dup) return mensajeDuplicado(dup);
     return null;
   }
@@ -418,11 +423,13 @@
     const e = validarDatos(s, d);
     if (e) return err(e);
     const emailsGer = (s.config && s.config.emailsGerentes) || defaultConfig().emailsGerentes;
+    const tel1 = soloDigitos(d.telefono);
+    const tel2Raw = d.telefonoSecundario ? soloDigitos(d.telefonoSecundario) : '';
     const p = {
       id: uid('p'),
       nombre: String(d.nombre).trim(),
-      telefono: soloDigitos(d.telefono),
-      telefonoSecundario: d.telefonoSecundario ? soloDigitos(d.telefonoSecundario) : '',
+      telefono: tel1,
+      telefonoSecundario: tel2Raw && tel2Raw !== tel1 ? tel2Raw : '',
       cedula: d.cedula ? String(d.cedula).trim().toUpperCase() : '',
       tipoCredito: String(d.tipoCredito || 'NV(NUEVO)').trim(),
       direccion: String(d.direccion || '').trim(),
@@ -464,12 +471,14 @@
     if (e) return err(e);
     const sucursalDestino = d.sucursal && s.config.sucursales.includes(d.sucursal) ? d.sucursal : promotor.sucursal;
     const emailsGer = (s.config && s.config.emailsGerentes) || defaultConfig().emailsGerentes;
+    const tel1 = soloDigitos(d.telefono);
+    const tel2Raw = d.telefonoSecundario ? soloDigitos(d.telefonoSecundario) : '';
     const p = {
       id: uid('p'),
       origenTipo: 'promotor',
       nombre: String(d.nombre).trim(),
-      telefono: soloDigitos(d.telefono),
-      telefonoSecundario: d.telefonoSecundario ? soloDigitos(d.telefonoSecundario) : '',
+      telefono: tel1,
+      telefonoSecundario: tel2Raw && tel2Raw !== tel1 ? tel2Raw : '',
       cedula: d.cedula ? String(d.cedula).trim().toUpperCase() : '',
       tipoCredito: String(d.tipoCredito || 'NV(NUEVO)').trim(),
       direccion: String(d.direccion || '').trim(),
@@ -529,7 +538,8 @@
     }
 
     const telParsed = limpiarTelefonoCC(d.telefono);
-    const telSecParsed = d.telefonoSecundario ? limpiarTelefonoCC(d.telefonoSecundario).telefono : telParsed.telefonoSecundario;
+    const telSecCandidate = d.telefonoSecundario ? limpiarTelefonoCC(d.telefonoSecundario).telefono : telParsed.telefonoSecundario;
+    const telSecParsed = telSecCandidate && telSecCandidate !== telParsed.telefono ? telSecCandidate : '';
     const montoParsed = parseMonto(d.monto);
     const cleanData = {
       nombre: String(d.nombre || '').trim(),
@@ -541,7 +551,7 @@
 
     const e = validarDatos(s, cleanData);
     if (e) {
-      const dup = buscarDuplicado(s, cleanData.telefono, cleanData.cedula);
+      const dup = buscarDuplicado(s, cleanData.telefono, cleanData.cedula, undefined, cleanData.telefonoSecundario);
       if (dup) return Object.assign(err(e), { duplicate: true, existingId: dup.prospecto.id });
       return err(e);
     }
@@ -761,6 +771,7 @@
     const conteoTel = {};
     const conteoCli = {};
     const vistosEnArchivo = new Set();
+    const vistosCedulaEnArchivo = new Set();
 
     (Array.isArray(filas) ? filas : []).forEach((row, idx) => {
       const cliente = String(row.Cliente ?? row.cliente ?? row.Nombre ?? row.nombre ?? '').trim();
@@ -772,8 +783,9 @@
       const tipoCredito = String(row.TipoCredito ?? row.tipo_credito ?? opts.tipoCredito ?? 'NV(NUEVO)').trim();
       const plataforma = String(row.Plataforma ?? row.plataforma ?? opts.plataforma ?? 'Cambaceo / Campo').trim();
       const cedula = String(row.Cedula ?? row.cedula ?? '').trim();
+      const cedNorm = normCedula(cedula);
 
-      const montoNum = Number(String(rawValor).replace(/[^0-9.]/g, '')) || 0;
+      const montoNum = Number(parseMonto(rawValor)) || 0;
       const prom = resolverPromotorCSV(s, rawProm, opts.sucursal, opts.promotorDefault);
       const infoTel = categorizarTelefonoCSV(rawTel);
 
@@ -782,7 +794,7 @@
         nombre: cliente,
         telefonoOriginal: rawTel,
         telefono: infoTel.limpio,
-        telefonoSecundario: infoTel.secundario || '',
+        telefonoSecundario: infoTel.secundario && infoTel.secundario !== infoTel.limpio ? infoTel.secundario : '',
         cedula,
         promotorOriginal: rawProm,
         promotorId: prom ? prom.id : '',
@@ -814,15 +826,23 @@
       }
 
       if (infoTel.categoria === 'validos' || (opts.recuperarEspeciales && infoTel.categoria === 'especiales' && infoTel.recuperable)) {
-        const dup = buscarDuplicado(s, infoTel.limpio, cedula);
-        if (dup) {
+        const dup = buscarDuplicado(s, infoTel.limpio, cedula, undefined, item.telefonoSecundario);
+        if (cedNorm && cedNorm.length !== 14) {
+          item.motivoDuplicado = 'Cédula inválida (debe tener 14 caracteres).';
+          categorias.longitud.push(item);
+        } else if (dup) {
           item.motivoDuplicado = mensajeDuplicado(dup);
           categorias.duplicadosDB.push(item);
-        } else if (vistosEnArchivo.has(infoTel.limpio)) {
+        } else if (vistosEnArchivo.has(infoTel.limpio) || (item.telefonoSecundario && vistosEnArchivo.has(item.telefonoSecundario))) {
           item.motivoDuplicado = 'Teléfono repetido dentro del mismo archivo CSV.';
+          categorias.duplicadosDB.push(item);
+        } else if (cedNorm && vistosCedulaEnArchivo.has(cedNorm)) {
+          item.motivoDuplicado = 'Cédula repetida dentro del mismo archivo CSV.';
           categorias.duplicadosDB.push(item);
         } else if (cliente.length >= 3) {
           vistosEnArchivo.add(infoTel.limpio);
+          if (item.telefonoSecundario) vistosEnArchivo.add(item.telefonoSecundario);
+          if (cedNorm) vistosCedulaEnArchivo.add(cedNorm);
           categorias.validos.push(item);
         } else {
           item.motivoDuplicado = 'Nombre de cliente vacío o menor a 3 caracteres.';
@@ -1076,7 +1096,8 @@
     const next = Object.assign({}, p);
     CAMPOS_EDITABLES.forEach((k) => { if (k in patch) next[k] = patch[k]; });
     next.telefono = soloDigitos(next.telefono);
-    next.telefonoSecundario = next.telefonoSecundario ? soloDigitos(next.telefonoSecundario) : '';
+    const nextTelSec = next.telefonoSecundario ? soloDigitos(next.telefonoSecundario) : '';
+    next.telefonoSecundario = nextTelSec && nextTelSec !== next.telefono ? nextTelSec : '';
     next.monto = Number(next.monto) || 0;
     next.gestorId = next.gestorId || null;
     if (esCallCenterDirecto(p)) {
@@ -2350,6 +2371,188 @@
     return s;
   }
 
+  // Clean operational start for Go-Live Production: wipes all test prospects, notifications & old logs
+  // while preserving 100% of real collaborators, custom passwords, branches, and configuration.
+  function limpiarParaProduccion(s, actor) {
+    if (!actor || actor.rol !== 'admin' || !actor.activo) {
+      return err('Solo el Administrador General puede poner el sistema en limpio para producción.');
+    }
+    const prospectosEliminados = Array.isArray(s.prospectos) ? s.prospectos.length : 0;
+    const notificacionesEliminadas = Array.isArray(s.notificaciones) ? s.notificaciones.length : 0;
+    const eventosPrevios = Array.isArray(s.auditoria) ? s.auditoria.length : 0;
+    s.prospectos = [];
+    s.notificaciones = [];
+    s.auditoria = [];
+    s.officialPromotersV2 = true;
+    s.realRosterV3 = true;
+    s.realRosterV4 = true;
+    s.supervisorsV5 = true;
+    auditar(
+      s,
+      actor,
+      'Producción iniciada en limpio',
+      `Sistema puesto en limpio para producción (${prospectosEliminados} prospectos de prueba limpiados · ${s.usuarios.length} colaboradores activos conservados).`
+    );
+    return {
+      ok: true,
+      prospectosEliminados,
+      notificacionesEliminadas,
+      eventosPrevios,
+      usuariosConservados: s.usuarios.length,
+    };
+  }
+
+  // Builds a rich, isolated Demo / Dev Sandbox state without touching or mutating baseState.
+  function seedDemo(baseState) {
+    const freshSeed = seed();
+    const s = JSON.parse(JSON.stringify(freshSeed));
+    if (baseState && typeof baseState === 'object') {
+      if (baseState.config) s.config = JSON.parse(JSON.stringify(baseState.config));
+      if (Array.isArray(baseState.usuarios) && baseState.usuarios.length) {
+        // Merge baseState users while ensuring full active roster for multi-role demo switching
+        const byId = new Map(baseState.usuarios.map((u) => [u.id, JSON.parse(JSON.stringify(u))]));
+        s.usuarios = s.usuarios.map((su) => Object.assign({}, su, byId.get(su.id) || {}, { activo: true }));
+        for (const [uidKey, uExtra] of byId.entries()) {
+          if (!s.usuarios.some((x) => x.id === uidKey)) s.usuarios.push(uExtra);
+        }
+      }
+    }
+    s._demo = true;
+    s._scoped = false;
+
+    const findU = (id, rol, suc) =>
+      s.usuarios.find((u) => u.id === id && u.activo) ||
+      s.usuarios.find((u) => u.rol === rol && (!suc || u.sucursal === suc) && u.activo) ||
+      s.usuarios.find((u) => u.rol === rol);
+
+    const cc1 = findU('u-cc-betsy', 'callcenter');
+    const cc2 = findU('u-cc-xochil', 'callcenter');
+    const cc3 = findU('u-cc-eva', 'callcenter');
+    const gerMga = findU('u-ger-managua', 'gerente', 'Managua');
+    const gerEst = findU('u-ger-esteli', 'gerente', 'Estelí');
+    const gerRivas = findU('u-ger-rivas', 'gerente', 'Rivas');
+    const proMga = findU('u-pro-mga-lester', 'promotor', 'Managua');
+    const gesMga = findU('u-ges-mga-jamilton', 'gestor', 'Managua');
+    const gesEst = findU('u-ges-est-ali', 'gestor', 'Estelí');
+    const gesRiv = findU('u-ges-riv-luis', 'gestor', 'Rivas');
+    const admin = findU('u-admin', 'admin');
+
+    const base = Date.now();
+    let t = 0;
+    const at = (diasAtras, horas) => { setClock(() => new Date(base - diasAtras * 864e5 + (horas || 0) * 36e5 + (t++) * 6e4)); };
+
+    try {
+      // Enrich demo portfolio with Call Center Directo leads & multi-branch active/closed cases
+      if (cc1) {
+        at(0.3, 1);
+        const rcc1 = capturarCasoCallCenterDirecto(s, cc1, {
+          nombre: 'Karla Patricia Morales Vega',
+          telefono: '8620-4411',
+          cedula: '001-180692-0014L',
+          sucursal: 'Managua',
+          tipoCredito: 'NV(NUEVO)',
+          monto: 32000,
+          negocio: 'Salón de belleza / Barbería',
+          direccion: 'Altamira, de donde fue la Vicky 2c al sur',
+          plataforma: 'Whatsapp',
+          campana: 'Campaña Meta Crédito Pyme',
+          notas: 'Solicita visita por la tarde, cuenta con local propio.',
+          sheetRow: 312,
+        });
+        if (rcc1.ok && gerMga && proMga && gesMga) {
+          at(0.2, 2);
+          cambiarEstado(s, gerMga, rcc1.prospecto.id, 'seguimiento', {
+            asignadoPromotorId: proMga.id,
+            gestorId: gesMga.id,
+            instrucciones: 'Visitar hoy 2:00 pm y levantar inventario de equipos.',
+          });
+        }
+      }
+      if (cc2) {
+        at(0.15, 0);
+        capturarCasoCallCenterDirecto(s, cc2, {
+          nombre: 'Roberto Carlos Gaitán Solís',
+          telefono: '8740-5522',
+          sucursal: 'Estelí',
+          tipoCredito: 'RP(REPRESTAMO)',
+          monto: 45000,
+          negocio: 'Transporte',
+          direccion: 'Barrio El Rosario, Estelí, frente al colegio',
+          plataforma: 'Facebook',
+          campana: 'Formulario Digital Estelí',
+          notas: 'Excelente récord previo, desea renovar unidad.',
+          sheetRow: 315,
+        });
+      }
+      if (cc3 && gerRivas && gesRiv) {
+        at(4, 1);
+        const rcc3 = capturarCasoCallCenterDirecto(s, cc3, {
+          nombre: 'María Fernanda Chavarría',
+          telefono: '8510-7788',
+          sucursal: 'Rivas',
+          tipoCredito: 'NV(NUEVO)',
+          monto: 28000,
+          negocio: 'Comedor / Fritanga',
+          direccion: 'Rivas centro, del parque 1c al norte',
+          plataforma: 'Instagram',
+          sheetRow: 308,
+        });
+        if (rcc3.ok) {
+          at(3, 2);
+          cambiarEstado(s, gerRivas, rcc3.prospecto.id, 'seguimiento', {
+            gestorId: gesRiv.id,
+            instrucciones: 'Evaluar flujo de caja de comedor.',
+          });
+          at(1, 3);
+          cambiarEstado(s, gesRiv, rcc3.prospecto.id, 'desembolsado', { monto: 28000 });
+        }
+      }
+      if (cc1 && gerEst && gesEst) {
+        at(5, 1);
+        const rcc4 = capturarCasoCallCenterDirecto(s, cc1, {
+          nombre: 'Denis Alejandro Blandón',
+          telefono: '8930-1199',
+          sucursal: 'Estelí',
+          tipoCredito: 'RC(REC.INACTIVO)',
+          monto: 35000,
+          negocio: 'Taller',
+          direccion: 'Salida sur Estelí, taller automotriz',
+          plataforma: 'Whatsapp',
+          sheetRow: 304,
+        });
+        if (rcc4.ok) {
+          at(4, 2);
+          cambiarEstado(s, gerEst, rcc4.prospecto.id, 'seguimiento', {
+            gestorId: gesEst.id,
+            instrucciones: 'Confirmar maquinaria y garantías.',
+          });
+          at(2, 1);
+          cambiarEstado(s, gerEst, rcc4.prospecto.id, 'desembolsado', { monto: 35000 });
+        }
+      }
+      if (proMga) {
+        at(0.05, 0);
+        crearProspecto(s, proMga, {
+          nombre: 'Silvia Elena Membreño',
+          telefono: '8815-9090',
+          cedula: '001-090988-0022P',
+          tipoCredito: 'NV(NUEVO)',
+          plataforma: 'Cambaceo / Campo',
+          direccion: 'Mercado Huembes, módulo C-14',
+          negocio: 'Artesanía / Calzado',
+          monto: 22000,
+          notas: 'Captada en recorrido matutino (Entorno Demo).',
+        });
+      }
+    } finally {
+      setClock(null);
+    }
+
+    s.notificaciones.forEach((n) => { n.toasted = true; n.leida = Date.now() - new Date(n.ts) > 2 * 864e5; });
+    auditar(s, admin, 'Entorno Demo Inicializado', 'Sandbox interactivo aislado activado (0 impacto en base de datos de producción).');
+    return s;
+  }
+
   return {
     ROLES, ESTADOS, PASO, ORIGEN_CC_ID, ORIGEN_CC_NOMBRE, CAMPOS_EDITABLES, TZ_OFFSET_MS, setClock, defaultConfig, soloDigitos, normCedula, validarTelefono, fill,
     sinAcentos, normUser, esCallCenterDirecto, limpiarTelefonoCC, parseMonto, normalizarSucursal, sucursalParaSheet,
@@ -2358,6 +2561,6 @@
     categorizarTelefonoCSV, resolverPromotorCSV, clasificarFilasCSV, importarFilasCSV,
     cambiarEstado, agregarNota, adminEditarProspecto, guardarUsuario, toggleUsuario, guardarConfig, marcarLeidas,
     fechaClave, mesClave, semanaClave, fechaDesembolso, fechaCalificado, fechaAsignado, rangoPeriodo, enRango, filtrarPorPeriodo, pendientesAnteriores, mesesDisponibles, seriesTemporales, resumenMensual,
-    metricas, analizarSucursales, gerentesDe, seed, upgradeState,
+    metricas, analizarSucursales, gerentesDe, seed, upgradeState, limpiarParaProduccion, seedDemo,
   };
 });

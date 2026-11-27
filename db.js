@@ -703,20 +703,37 @@ async function queryTable(tableName, limit) {
   } else if (tableName === 'alfatrack_state') {
     rows = [{ id: 'main', version: state.version, bytes: JSON.stringify(state).length }];
   }
-  const columns = rows.length ? Object.keys(rows[0]) : [];
+  const DEFAULT_TABLE_COLUMNS = {
+    alfatrack_usuarios: ['id', 'username', 'password', 'password_hash', 'nombre', 'rol', 'sucursal', 'email', 'activo', 'ultimo_acceso', 'actualizado'],
+    alfatrack_prospectos: ['id', 'nombre', 'telefono', 'cedula', 'tipo_credito', 'negocio', 'monto', 'plataforma', 'origen_tipo', 'promotor_origen_id', 'promotor_nombre', 'asignado_promotor_id', 'gestor_id', 'sheet_row', 'external_id', 'sucursal', 'estado', 'creado', 'actualizado'],
+    alfatrack_notificaciones: ['id', 'user_id', 'texto', 'prospecto_id', 'ts', 'leida', 'toasted'],
+    alfatrack_auditoria: ['ts', 'userId', 'usuario', 'rol', 'accion', 'detalle'],
+    alfatrack_config: ['clave', 'valor_json'],
+    alfatrack_backups: ['id', 'nombre', 'creado', 'autor', 'resumen'],
+    alfatrack_state: ['id', 'version', 'bytes'],
+  };
+  const columns = rows.length ? Object.keys(rows[0]) : (DEFAULT_TABLE_COLUMNS[tableName] || []);
   return { ok: true, table: tableName, columns, rows: rows.slice(0, lim), latencyMs: 1 };
 }
 
 async function runSafeSQL(sqlQuery) {
   const q = String(sqlQuery || '').trim();
   if (!q) return { ok: false, error: 'Escriba una consulta SQL.' };
+  if (/--|\/\*|\*\//.test(q)) {
+    return { ok: false, error: 'Comentarios SQL (-- o /* */) no están permitidos en la consola de consulta.' };
+  }
   if (!/^(SELECT|PRAGMA|EXPLAIN)\b/i.test(q)) {
     return { ok: false, error: 'Por seguridad, la consola SQL solo permite consultas de lectura (SELECT / PRAGMA / EXPLAIN).' };
   }
-  if (/[;].+\S/.test(q)) {
+  if (/;[\s\S]*\S/.test(q)) {
     return { ok: false, error: 'Solo se permite una sentencia SQL por consulta.' };
   }
-  if (/\b(DROP|DELETE|UPDATE|INSERT|ALTER|ATTACH|DETACH|REPLACE|CREATE)\b/i.test(q)) {
+  if (/^PRAGMA\b/i.test(q)) {
+    if (/=/i.test(q) || !/^PRAGMA\s+(table_info|table_list|index_list|foreign_key_list|database_list|compile_options)\b/i.test(q)) {
+      return { ok: false, error: 'Comandos PRAGMA de escritura o no autorizados están bloqueados en la consola SQL.' };
+    }
+  }
+  if (/\b(DROP|DELETE|UPDATE|INSERT|ALTER|ATTACH|DETACH|REPLACE|CREATE|VACUUM|REINDEX)\b/i.test(q)) {
     return { ok: false, error: 'Comandos de escritura bloqueados en consola de consulta.' };
   }
 
@@ -729,11 +746,21 @@ async function runSafeSQL(sqlQuery) {
     return { ok: true, columns: parsed.columns, rows: parsed.rows, latencyMs: r.latencyMs };
   }
 
+  const pragmaMatch = q.match(/^PRAGMA\s+table_info\(\s*['"]?(alfatrack_\w+)['"]?\s*\)/i);
+  if (pragmaMatch) {
+    const tbl = pragmaMatch[1].toLowerCase();
+    if (!ALLOWED_TABLES.includes(tbl)) return { ok: false, error: `Tabla no encontrada: ${tbl}` };
+    const sample = await queryTable(tbl, 1);
+    const rows = (sample.columns || []).map((name, idx) => ({ cid: idx, name, type: 'TEXT', notnull: 0, pk: idx === 0 ? 1 : 0 }));
+    return { ok: true, columns: ['cid', 'name', 'type', 'notnull', 'pk'], rows, latencyMs: 1 };
+  }
+
   const m = q.match(/FROM\s+(alfatrack_\w+)/i);
   if (!m) return { ok: false, error: 'Indique una tabla válida (alfatrack_usuarios, alfatrack_prospectos, etc.).' };
   const tbl = m[1].toLowerCase();
   if (!ALLOWED_TABLES.includes(tbl)) return { ok: false, error: `Tabla no encontrada: ${tbl}` };
-  return queryTable(tbl, 200);
+  const limMatch = q.match(/\bLIMIT\s+(\d+)/i);
+  return queryTable(tbl, limMatch ? Number(limMatch[1]) : 200);
 }
 
 async function createBackup(actor, nombre) {

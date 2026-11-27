@@ -34,6 +34,7 @@
   const isDbManagerUrl = () => /^\/(?:turso|db|gestor-db\.html)$/i.test(location.pathname || '') || /(?:^|[?&])(?:tab|view)=(?:bd|turso|db)\b/i.test(location.search || '') || /^#(?:turso|bd|db)$/i.test(location.hash || '');
 
   let S = load();
+  let realSnapshot = null; // Frozen real production state & session while DEV Demo Sandbox is active
   let knownNotifIds = new Set();
   let knownProspects = new Map();
   let toastedNotifIds = new Set();
@@ -97,6 +98,13 @@
       lastSync: '',
       tursoConnected: true,
     },
+    demo: {
+      active: false,
+      opsCount: 0,
+      sheetSeq: 320,
+      simSeq: 0,
+      backups: [],
+    },
     bell: false,
     modal: null, // {type, id, pre}
   };
@@ -126,6 +134,10 @@
   }
 
   const saveLocal = () => {
+    if (ui.demo.active) {
+      try { sessionStorage.setItem('alfatrack_demo_sandbox', JSON.stringify(S)); } catch {}
+      return;
+    }
     try { localStorage.setItem(KEY, JSON.stringify(S)); } catch {}
   };
 
@@ -182,6 +194,10 @@
   }
 
   function logoutSession(silent) {
+    if (ui.demo.active) {
+      exitDemoMode(false);
+      return;
+    }
     if (isHttp() && ui.token) {
       fetch('/api/auth/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + ui.token } }).catch(() => {});
     }
@@ -279,6 +295,7 @@
   }
 
   async function pullFromCloud(forceRender, isPoll) {
+    if (ui.demo.active) return false;
     if (!isHttp() || !ui.autenticado || !ui.token) return false;
     if (pollInFlight) return false;
     if (isPoll && Date.now() - lastPollTs < 2000) return false;
@@ -286,6 +303,7 @@
     pollInFlight = true;
     try {
       const { res, data } = await apiFetch('/api/state', { method: 'GET', timeoutMs: isPoll ? 7000 : 12000 });
+      if (ui.demo.active) return false;
       if (!res.ok || !data || !data.ok || !data.state) return false;
       // Ignore stale responses that arrive after a newer local mutation
       if (isPoll && data.rev && ui.rev && Number(data.rev) < Number(ui.rev)) return false;
@@ -373,12 +391,23 @@
     opts = opts || {};
     const u = me();
     const rol = u ? u.rol : 'promotor';
-    if (!isHttp()) {
+    if (ui.demo.active || !isHttp()) {
       const r = localFallbackFn();
       if (!r || !r.ok) {
         toast((r && r.error) || 'Error en la operación.', 'error');
         SND.playForAction(rol, action, false);
         return { ok: false, error: r && r.error };
+      }
+      if (ui.demo.active) {
+        ui.demo.opsCount++;
+        if ((action === 'capturarCasoCallCenterDirecto' || action === 'reintentarSyncSheet' || (action === 'capturarProspectoCallCenter' && payload && payload.modo === 'directo')) && r.prospecto) {
+          const rowNum = (r.prospecto.sheetSync && Number(r.prospecto.sheetSync.sheetRow) > 1) ? Number(r.prospecto.sheetSync.sheetRow) : (++ui.demo.sheetSeq);
+          r.prospecto.sheetSync = { status: 'synced', sheetRow: rowNum, source: 'demo_sandbox', syncedAt: new Date().toISOString(), emailAlertExpected: true, lastError: '' };
+          r.sheetSync = { ok: true, sheetRow: rowNum };
+        }
+        ui.db.stats = buildDemoDbStats();
+        ui.ccSyncStatus = buildDemoCcStatus();
+        ui.db.lastSync = 'Sandbox en memoria';
       }
       saveLocal();
       snapshotKnown(S);
@@ -400,6 +429,10 @@
         toast(msg, 'error');
         SND.playForAction(rol, action, false);
         return { ok: false, error: msg, result: data && data.result };
+      }
+      if (data.token) {
+        ui.token = data.token;
+        try { localStorage.setItem(TKEY, data.token); } catch {}
       }
       if (data.state) {
         S = C.upgradeState(data.state, { scoped: Boolean(data.state._scoped) });
@@ -428,10 +461,289 @@
     }
   }
 
+  function buildDemoDbStats() {
+    return {
+      ok: true,
+      engine: 'Sandbox DEV en Memoria (BD Real Protegida)',
+      tursoUrl: 'sandbox://memoria-aislada (0 escrituras en Turso Cloud)',
+      tursoConnected: false,
+      source: 'demo-sandbox',
+      latencyMs: 1,
+      tables: [
+        { name: 'alfatrack_usuarios', rows: S.usuarios.length, desc: 'Usuarios y roles (clonados en memoria de prueba)' },
+        { name: 'alfatrack_prospectos', rows: S.prospectos.length, desc: 'Prospectos de demostración (aislados de producción)' },
+        { name: 'alfatrack_notificaciones', rows: S.notificaciones.length, desc: 'Alertas simuladas en entorno de prueba' },
+        { name: 'alfatrack_auditoria', rows: S.auditoria.length, desc: 'Bitácora local del Sandbox DEV' },
+        { name: 'alfatrack_config', rows: 1, desc: 'Sucursales, estados y plantillas del Sandbox' },
+        { name: 'alfatrack_backups', rows: ui.demo.backups.length, desc: 'Instantáneas locales del entorno Demo' },
+      ],
+      backups: ui.demo.backups.map((b) => ({ id: b.id, nombre: b.nombre, creado: b.creado, autor: b.autor, resumen: b.resumen })),
+    };
+  }
+
+  function buildDemoCcStatus() {
+    const directos = (S.prospectos || []).filter((p) => C.esCallCenterDirecto(p));
+    return {
+      ok: true,
+      endpoint: '/api/integrations/callcenter/ingest',
+      integrationKeyConfigured: true,
+      sheets: { enabled: false, mode: 'sandbox-aislado (protegido)', spreadsheetName: 'base de datos', tabName: 'Clientes' },
+      stats: {
+        totalDirectos: directos.length,
+        syncedToSheet: directos.filter((p) => p.sheetSync && p.sheetSync.status === 'synced').length,
+        pendingSheetSync: directos.filter((p) => !p.sheetSync || p.sheetSync.status === 'pending').length,
+        errorSheetSync: 0,
+        fromPythonApp: directos.filter((p) => p.origenApp === 'python_callcenter').length,
+        fromWebApp: directos.filter((p) => p.origenApp !== 'python_callcenter').length,
+      },
+    };
+  }
+
+  function localTableRows(name) {
+    const DEFAULTS = {
+      alfatrack_usuarios: ['id', 'username', 'password', 'nombre', 'rol', 'sucursal', 'email', 'activo'],
+      alfatrack_prospectos: ['id', 'nombre', 'telefono', 'tipo_credito', 'monto', 'promotor_nombre', 'sucursal', 'estado'],
+      alfatrack_notificaciones: ['id', 'userId', 'texto', 'prospectoId', 'ts', 'leida'],
+      alfatrack_auditoria: ['ts', 'usuario', 'rol', 'accion', 'detalle'],
+      alfatrack_config: ['clave', 'valor_json'],
+      alfatrack_backups: ['id', 'nombre', 'creado', 'autor', 'resumen'],
+      alfatrack_state: ['id', 'version', 'bytes'],
+    };
+    const rows = name === 'alfatrack_usuarios'
+      ? S.usuarios.map((u) => ({ id: u.id, username: u.username, password: u.password, nombre: u.nombre, rol: u.rol, sucursal: u.sucursal, email: u.email || '', activo: u.activo ? 1 : 0 }))
+      : name === 'alfatrack_prospectos'
+        ? S.prospectos.map((p) => ({ id: p.id, nombre: p.nombre, telefono: p.telefono, tipo_credito: p.tipoCredito || 'NV(NUEVO)', monto: p.monto, promotor_nombre: p.promotor_nombre, sucursal: p.sucursal, estado: p.estado }))
+        : name === 'alfatrack_notificaciones'
+          ? S.notificaciones.slice(-100)
+          : name === 'alfatrack_config'
+            ? [{ clave: 'config', valor_json: JSON.stringify(S.config) }]
+            : name === 'alfatrack_backups'
+              ? ui.demo.backups.map((b) => ({ id: b.id, nombre: b.nombre, creado: b.creado, autor: b.autor, resumen: b.resumen }))
+              : name === 'alfatrack_state'
+                ? [{ id: 'sandbox', version: S.version, bytes: JSON.stringify(S).length }]
+                : S.auditoria.slice(-100);
+    return { ok: true, table: name, columns: rows.length ? Object.keys(rows[0]) : (DEFAULTS[name] || []), rows, latencyMs: 1 };
+  }
+
+  function runDemoSafeSQL(rawSql) {
+    const q = String(rawSql || '').trim();
+    if (!q) return { ok: false, error: 'Escriba una consulta SQL.' };
+    if (/--|\/\*|\*\//.test(q)) return { ok: false, error: 'Comentarios SQL (-- o /* */) no están permitidos en la consola de consulta.' };
+    if (!/^(SELECT|PRAGMA|EXPLAIN)\b/i.test(q)) return { ok: false, error: 'Por seguridad, la consola SQL solo permite consultas de lectura (SELECT / PRAGMA / EXPLAIN).' };
+    if (/;[\s\S]*\S/.test(q)) return { ok: false, error: 'Solo se permite una sentencia SQL por consulta.' };
+    if (/^PRAGMA\b/i.test(q)) {
+      if (/=/i.test(q) || !/^PRAGMA\s+(table_info|table_list|index_list|foreign_key_list|database_list|compile_options)\b/i.test(q)) {
+        return { ok: false, error: 'Comandos PRAGMA de escritura o no autorizados están bloqueados en la consola SQL.' };
+      }
+    }
+    if (/\b(DROP|DELETE|UPDATE|INSERT|ALTER|ATTACH|DETACH|REPLACE|CREATE|VACUUM|REINDEX)\b/i.test(q)) {
+      return { ok: false, error: 'Comandos de escritura bloqueados en consola de consulta.' };
+    }
+    const pm = q.match(/^PRAGMA\s+table_info\(\s*['"]?(alfatrack_\w+)['"]?\s*\)/i);
+    if (pm) {
+      const sample = localTableRows(pm[1].toLowerCase());
+      return { ok: true, columns: ['cid', 'name', 'type'], rows: sample.columns.map((c, i) => ({ cid: i, name: c, type: 'TEXT' })), latencyMs: 1 };
+    }
+    const m = q.match(/FROM\s+(alfatrack_\w+)/i);
+    if (!m) return { ok: false, error: 'Indique una tabla válida (alfatrack_usuarios, alfatrack_prospectos, etc.).' };
+    const limM = q.match(/\bLIMIT\s+(\d+)/i);
+    const out = localTableRows(m[1].toLowerCase());
+    out.rows = out.rows.slice(0, limM ? Number(limM[1]) : 100);
+    return out;
+  }
+
+  function ensureValidDemoUser() {
+    if (!ui.demo.active) return;
+    const cur = user(ui.userId);
+    if (cur && cur.activo) return;
+    const fallback = user('u-admin') || (S.usuarios || []).find((x) => x.rol === 'admin' && x.activo) || (S.usuarios || []).find((x) => x.activo) || (S.usuarios || [])[0];
+    if (fallback) ui.userId = fallback.id;
+  }
+
+  function enterDemoMode() {
+    if (ui.demo.active) return;
+    const curUser = me();
+    if (!curUser || curUser.rol !== 'admin') {
+      toast('Solo el Administrador General puede activar el Entorno DEV / Demostración.', 'error');
+      return;
+    }
+    realSnapshot = {
+      S: JSON.parse(JSON.stringify(S)),
+      userId: ui.userId,
+      token: ui.token,
+      rev: ui.rev,
+      tab: JSON.parse(JSON.stringify(ui.tab)),
+      periodo: JSON.parse(JSON.stringify(ui.periodo)),
+      f: JSON.parse(JSON.stringify(ui.f)),
+      sucursalMetrica: ui.sucursalMetrica,
+      gerOrigen: ui.gerOrigen,
+      dbStats: ui.db.stats,
+      dbTable: ui.db.tableData,
+      sqlResult: ui.db.sqlResult,
+      ccSyncStatus: ui.ccSyncStatus,
+      tursoConnected: ui.db.tursoConnected,
+      lastSync: ui.db.lastSync,
+    };
+    S = C.seedDemo(realSnapshot.S);
+    ui.demo.active = true;
+    ui.demo.opsCount = 0;
+    ui.demo.sheetSeq = 320;
+    ui.demo.simSeq = 0;
+    ui.demo.backups = [{
+      id: 'demo-bk-init',
+      nombre: 'Instantánea Inicial Entorno Demo',
+      creado: new Date().toISOString(),
+      autor: 'Sandbox DEV',
+      resumen: `${S.usuarios.length} usuarios · ${S.prospectos.length} prospectos demo`,
+      payload_json: JSON.stringify(S),
+    }];
+    ui.modal = null;
+    ui.bell = false;
+    ui.tab = {};
+    ui.periodo = { tipo: 'mes', mes: '', desde: '', hasta: '', granularidad: 'auto' };
+    ui.f = { sucursal: '', estado: '', origen: '', tipoCredito: '', plataforma: '', desde: '', hasta: '', q: '' };
+    ui.sucursalMetrica = '';
+    ui.gerOrigen = '';
+    ui.db.stats = buildDemoDbStats();
+    ui.db.tableData = null;
+    ui.db.sqlResult = null;
+    ui.ccSyncStatus = buildDemoCcStatus();
+    ui.db.lastSync = 'Sandbox en memoria';
+    document.documentElement.dataset.demo = '1';
+    toastedNotifIds = new Set();
+    hydrateToasted(S);
+    snapshotKnown(S);
+    saveLocal();
+    SND.play('admin_ok');
+    render();
+    toast('🧪 Entorno DEV / Demostración activado. Base de datos real 100% protegida.', 'ok');
+  }
+
+  function exitDemoMode(silent) {
+    if (!ui.demo.active) return;
+    const snap = realSnapshot;
+    realSnapshot = null;
+    ui.demo.active = false;
+    ui.demo.backups = [];
+    delete document.documentElement.dataset.demo;
+    try { sessionStorage.removeItem('alfatrack_demo_sandbox'); } catch {}
+    if (snap) {
+      S = snap.S;
+      ui.userId = snap.userId;
+      ui.token = snap.token;
+      ui.rev = snap.rev;
+      ui.tab = snap.tab;
+      ui.periodo = snap.periodo;
+      ui.f = snap.f;
+      ui.sucursalMetrica = snap.sucursalMetrica;
+      ui.gerOrigen = snap.gerOrigen;
+      ui.db.stats = snap.dbStats;
+      ui.db.tableData = snap.dbTable;
+      ui.db.sqlResult = snap.sqlResult;
+      ui.ccSyncStatus = snap.ccSyncStatus;
+      ui.db.tursoConnected = snap.tursoConnected;
+      ui.db.lastSync = snap.lastSync;
+    }
+    ui.modal = null;
+    ui.bell = false;
+    toastedNotifIds = loadToastedIds(ui.userId);
+    hydrateToasted(S);
+    snapshotKnown(S);
+    render();
+    if (!silent) {
+      SND.play('admin_ok');
+      toast('🔒 Saliste del Modo Demo. Base de datos real restaurada intacta.', 'ok');
+    }
+    if (isHttp() && ui.autenticado && ui.token) {
+      pullFromCloud(true, false);
+    }
+  }
+
+  function switchDemoRole(targetRol, targetUserId) {
+    if (!ui.demo.active) return;
+    let nextUser = targetUserId ? user(targetUserId) : null;
+    if (!nextUser && targetRol) {
+      const defaults = {
+        admin: 'u-admin',
+        supervisor: 'u-sup-yesser',
+        callcenter: 'u-cc-betsy',
+        gerente: 'u-ger-managua',
+        promotor: 'u-pro-mga-lester',
+        gestor: 'u-ges-mga-jamilton',
+      };
+      nextUser = (defaults[targetRol] && user(defaults[targetRol])) || S.usuarios.find((x) => x.rol === targetRol && x.activo);
+    }
+    if (!nextUser) return;
+    ui.userId = nextUser.id;
+    ui.modal = null;
+    ui.bell = false;
+    snapshotKnown(S);
+    SND.play('notify');
+    render();
+    toast(`🧪 Probando vista de ${C.ROLES[nextUser.rol]}: ${nextUser.nombre} (${nextUser.sucursal})`, 'info');
+  }
+
+  function simularCasoEnVivoDemo() {
+    if (!ui.demo.active) return;
+    const u = me();
+    if (!u) return;
+    let phone = '';
+    for (let k = 0; k < 50; k++) {
+      const cand = String(89600000 + (++ui.demo.simSeq) * 7 + k);
+      if (!C.buscarDuplicado(S, cand, '')) { phone = cand; break; }
+    }
+    if (!phone) phone = String(85000000 + Math.floor(Math.random() * 4999999));
+    const nombres = ['Lucía Fernanda Rivas', 'Óscar Danilo Chavarría', 'Miriam del Socorro Blandón', 'Héctor Manuel Zeledón', 'Kenia Yamileth Orozco', 'Byron José Altamirano'];
+    const rubros = ['Pulpería', 'Comedor / Fritanga', 'Taller', 'Venta de ropa', 'Panadería / Tortillería', 'Transporte'];
+    const idx = ui.demo.simSeq % nombres.length;
+    const cliNombre = `${nombres[idx]} (Demo #${ui.demo.simSeq})`;
+    const rubro = rubros[idx];
+    const monto = 18000 + (idx * 5000);
+    const ccAg = S.usuarios.find((x) => x.rol === 'callcenter' && x.activo) || u;
+
+    let msg = '';
+    if (u.rol === 'promotor') {
+      const r = C.crearProspecto(S, u, { nombre: cliNombre, telefono: phone, negocio: rubro, monto, direccion: `${u.sucursal}, sector comercial`, plataforma: 'Cambaceo / Campo', notas: 'Simulación en vivo desde Sandbox DEV.' });
+      if (r.ok) { msg = `⚡ Prospecto simulado: ${cliNombre} registrado con tu Candado de Origen.`; SND.play('prospect_created'); }
+    } else if (u.rol === 'callcenter') {
+      const prom = S.usuarios.find((x) => x.rol === 'promotor' && x.activo);
+      const r = prom ? C.crearProspecto(S, prom, { nombre: cliNombre, telefono: phone, negocio: rubro, monto, direccion: `${prom.sucursal}, barrio central`, plataforma: 'Whatsapp' }) : null;
+      if (r && r.ok) { msg = `📞 Nuevo prospecto simulado en tu cola: ${cliNombre} (${prom.sucursal}).`; SND.play('new_queue'); }
+    } else if (u.rol === 'gerente') {
+      const r = C.capturarCasoCallCenterDirecto(S, ccAg, { nombre: cliNombre, telefono: phone, sucursal: u.sucursal, monto, negocio: rubro, direccion: `${u.sucursal}, 2c al norte del parque`, plataforma: 'Facebook', sheetRow: ++ui.demo.sheetSeq });
+      if (r.ok) { msg = `🏢 Nuevo cliente pescado simulado en ${u.sucursal}: ${cliNombre} (C$ ${monto.toLocaleString('es-NI')}).`; SND.play('pescado_branch'); }
+    } else if (u.rol === 'gestor') {
+      const ger = S.usuarios.find((x) => x.rol === 'gerente' && x.sucursal === u.sucursal && x.activo) || S.usuarios.find((x) => x.rol === 'admin');
+      const r = C.capturarCasoCallCenterDirecto(S, ccAg, { nombre: cliNombre, telefono: phone, sucursal: u.sucursal, monto, negocio: rubro, direccion: `${u.sucursal}, frente al mercado`, plataforma: 'Whatsapp', sheetRow: ++ui.demo.sheetSeq });
+      if (r.ok && ger) {
+        C.cambiarEstado(S, ger, r.prospecto.id, 'seguimiento', { gestorId: u.id, instrucciones: 'Simulación Demo: realizar visita de evaluación hoy.' });
+        msg = `📋 Caso simulado asignado a tu bandeja de evaluación: ${cliNombre}.`;
+        SND.play('assigned_support');
+      }
+    } else {
+      const suc = ui.sucursalMetrica || 'Managua';
+      const r = C.capturarCasoCallCenterDirecto(S, ccAg, { nombre: cliNombre, telefono: phone, sucursal: suc, monto, negocio: rubro, direccion: `${suc}, avenida principal`, plataforma: 'Whatsapp', sheetRow: ++ui.demo.sheetSeq });
+      if (r.ok) { msg = `⚡ Caso simulado en ${suc}: ${cliNombre} (${money(monto)}) — Sheet Demo #${ui.demo.sheetSeq}.`; SND.play('admin_ok'); }
+    }
+    ui.demo.opsCount++;
+    ui.db.stats = buildDemoDbStats();
+    ui.ccSyncStatus = buildDemoCcStatus();
+    saveLocal();
+    snapshotKnown(S);
+    render();
+    if (msg) toast(msg, 'notif');
+  }
+
   async function fetchCcSyncStatus() {
+    if (ui.demo.active) {
+      ui.ccSyncStatus = buildDemoCcStatus();
+      render();
+      return;
+    }
     if (!isHttp() || !ui.autenticado) return;
     try {
       const { res, data } = await apiFetch('/api/integrations/callcenter/status', { method: 'GET' });
+      if (ui.demo.active) return;
       if (res.ok && data && data.ok) {
         ui.ccSyncStatus = data;
         render();
@@ -440,9 +752,15 @@
   }
 
   async function fetchDbStats() {
+    if (ui.demo.active) {
+      ui.db.stats = buildDemoDbStats();
+      render();
+      return;
+    }
     if (!isHttp() || !ui.autenticado) return;
     try {
       const { res, data } = await apiFetch('/api/db/stats', { method: 'GET' });
+      if (ui.demo.active) return;
       if (res.ok && data && data.ok) {
         ui.db.stats = data;
         ui.db.tursoConnected = Boolean(data.tursoConnected);
@@ -453,9 +771,10 @@
 
   async function fetchDbTable(name) {
     ui.db.activeTable = name;
-    if (isHttp()) {
+    if (!ui.demo.active && isHttp()) {
       try {
         const { res, data } = await apiFetch('/api/db/table?name=' + encodeURIComponent(name) + '&limit=200', { method: 'GET' });
+        if (ui.demo.active) return;
         if (res.ok && data && data.ok) {
           ui.db.tableData = data;
           render();
@@ -466,14 +785,7 @@
         return;
       } catch {}
     }
-    const rows = name === 'alfatrack_usuarios'
-      ? S.usuarios.map((u) => ({ id: u.id, username: u.username, password: u.password, nombre: u.nombre, rol: u.rol, sucursal: u.sucursal, email: u.email || '', activo: u.activo ? 1 : 0 }))
-      : name === 'alfatrack_prospectos'
-        ? S.prospectos.map((p) => ({ id: p.id, nombre: p.nombre, telefono: p.telefono, tipo_credito: p.tipoCredito || 'NV(NUEVO)', monto: p.monto, promotor_nombre: p.promotor_nombre, sucursal: p.sucursal, estado: p.estado }))
-        : name === 'alfatrack_notificaciones'
-          ? S.notificaciones.slice(-100)
-          : S.auditoria.slice(-100);
-    ui.db.tableData = { ok: true, table: name, columns: rows.length ? Object.keys(rows[0]) : [], rows };
+    ui.db.tableData = localTableRows(name);
     render();
   }
 
@@ -1180,7 +1492,7 @@
         </div>
         <div class="cols two">
           <label><span class="field-head"><span>Teléfono / WhatsApp *</span><span class="field-status" id="tel-status">0/8 dígitos</span></span><input name="telefono" inputmode="numeric" required maxlength="16" placeholder="8888-8888" data-dup data-fmt="tel"></label>
-          <label>Teléfono Secundario <small>(opcional)</small><input name="telefonoSecundario" inputmode="numeric" maxlength="16" placeholder="7777-7777" data-fmt="tel"></label>
+          <label>Teléfono Secundario <small>(opcional)</small><input name="telefonoSecundario" inputmode="numeric" maxlength="16" placeholder="7777-7777" data-dup data-fmt="tel"></label>
         </div>
         <div class="cols two">
           <label><span class="field-head"><span>Cédula <small>(opcional)</small></span><span class="field-status" id="ced-status"></span></span><input name="cedula" maxlength="16" placeholder="001-010190-0001A" data-dup data-fmt="ced"></label>
@@ -1277,7 +1589,7 @@
             <label>Monto Solicitado (C$) <small>(opcional)</small><input name="monto" type="number" min="1" step="100" placeholder="15000"></label>
           </div>
           <div class="cols two">
-            <label>Teléfono Secundario <small>(opcional)</small><input name="telefonoSecundario" inputmode="numeric" maxlength="16" placeholder="7777-1111" data-fmt="tel"></label>
+            <label>Teléfono Secundario <small>(opcional)</small><input name="telefonoSecundario" inputmode="numeric" maxlength="16" placeholder="7777-1111" data-dup data-fmt="tel"></label>
             <label><span class="field-head"><span>Cédula <small>(opcional)</small></span><span class="field-status" id="ced-status"></span></span><input name="cedula" maxlength="16" placeholder="001-010190-0001A" data-dup data-fmt="ced"></label>
           </div>
           <div id="dup-alert" class="alert" hidden></div>
@@ -1312,7 +1624,7 @@
             <label><span class="field-head"><span>Teléfono de Contacto *</span><span class="field-status" id="tel-status">0/8 dígitos</span></span><input name="telefono" inputmode="numeric" required maxlength="16" placeholder="8888-9999" data-dup data-fmt="tel"></label>
           </div>
           <div class="cols two">
-            <label>Teléfono Secundario <small>(opcional)</small><input name="telefonoSecundario" inputmode="numeric" maxlength="16" placeholder="7777-1111" data-fmt="tel"></label>
+            <label>Teléfono Secundario <small>(opcional)</small><input name="telefonoSecundario" inputmode="numeric" maxlength="16" placeholder="7777-1111" data-dup data-fmt="tel"></label>
             <label><span class="field-head"><span>Cédula <small>(opcional)</small></span><span class="field-status" id="ced-status"></span></span><input name="cedula" maxlength="16" placeholder="001-010190-0001A" data-dup data-fmt="ced"></label>
           </div>
           <div id="dup-alert" class="alert" hidden></div>
@@ -1502,6 +1814,7 @@
             <button type="button" class="btn sm primary" data-action="db-sync-now">☁️ Sincronizar con Turso</button>
             <button type="button" class="btn sm ghost" data-action="db-download-json">⬇️ Respaldo (.JSON)</button>
             <label class="btn sm ghost" style="margin:0;cursor:pointer">📂 Importar JSON<input type="file" accept=".json" data-change="db-import-json" hidden></label>
+            <button type="button" class="btn sm prod-clean-btn" data-action="modal-produccion">🧹 Empezar en Limpio (Producción)</button>
           </div>
         </div>
         <div class="table-wrap" style="margin-top:10px">
@@ -1528,7 +1841,7 @@
           <div class="table-wrap" style="max-height:360px;overflow:auto">
             <table class="table">
               <thead><tr>${(tblData.columns || []).map((c) => `<th>${h(c)}</th>`).join('')}</tr></thead>
-              <tbody>${tblData.rows.map((r) => `<tr>${(tblData.columns || []).map((c) => `<td>${h(typeof r[c] === 'object' ? JSON.stringify(r[c]) : String(r[c] ?? '').slice(0, 120))}</td>`).join('')}</tr>`).join('')}</tbody>
+              <tbody>${tblData.rows.length ? tblData.rows.map((r) => `<tr>${(tblData.columns || []).map((c) => `<td>${h(typeof r[c] === 'object' ? JSON.stringify(r[c]) : String(r[c] ?? '').slice(0, 120))}</td>`).join('')}</tr>`).join('') : `<tr><td colspan="${Math.max(1, (tblData.columns || []).length)}" style="text-align:center;color:var(--mut)">Esta tabla está limpia (0 registros).</td></tr>`}</tbody>
             </table>
           </div>
         </div>
@@ -1812,10 +2125,40 @@
     return nav + body;
   }
 
+  function adminCommandBarHTML() {
+    const isDemo = ui.demo.active;
+    const prosCount = S.prospectos.length;
+    const usersCount = S.usuarios.filter((x) => x.activo).length;
+    return `<section class="admin-cmd-bar" aria-label="Control de Producción y Entorno de Pruebas">
+      <div class="admin-cmd-info">
+        <div class="admin-cmd-title">
+          ${isDemo
+            ? '<span class="badge b-amber">🧪 MODO DEMOSTRACIÓN (SANDBOX DEV)</span>'
+            : (prosCount === 0
+              ? '<span class="badge b-green">🟢 PRODUCCIÓN EN LIMPIO · LISTA</span>'
+              : '<span class="badge b-green">🟢 ENTORNO DE PRODUCCIÓN ACTIVO</span>')}
+          <span>${prosCount} prospecto(s) · ${usersCount} colaboradores activos</span>
+        </div>
+        <span class="admin-cmd-sub">${isDemo
+          ? 'Estás en el entorno de prueba aislado: cualquier cambio aquí es temporal y NO toca Turso Cloud ni Google Sheets.'
+          : 'Activa el Entorno DEV para demostraciones sin tocar datos reales, o pon el sistema en limpio al salir a producción.'}</span>
+      </div>
+      <div class="admin-cmd-actions">
+        <button type="button" class="btn sm dev-btn" data-action="${isDemo ? 'demo-exit' : 'demo-toggle'}">
+          ${isDemo ? '⏹️ Salir de Modo Demo' : '🧪 DEV · Modo Demostración'}
+        </button>
+        <button type="button" class="btn sm prod-clean-btn" data-action="modal-produccion">
+          🧹 Empezar en Limpio (Producción)
+        </button>
+      </div>
+    </section>`;
+  }
+
   function vistaAdmin(u) {
     const tab = tabActual('adm', 'metricas');
     const rango = getPeriodoActivo();
     const prosPeriodo = C.filtrarPorPeriodo(S.prospectos, rango, { campo: 'creado' });
+    const cmdBar = adminCommandBarHTML();
     const nav = tabs('adm', [
       ['metricas', '📊 Métricas'],
       ['prospectos', '📋 Prospectos', prosPeriodo.length],
@@ -1892,8 +2235,13 @@
           <p class="hint">Variables: {cliente} {promotor} {sucursal} {monto} {agente} {actor} {gestor} {motivo} {instrucciones}</p>
           ${Object.keys(c.plantillas).map((k) => `<label>${h(k)}<textarea name="tpl_${k}" rows="2">${h(c.plantillas[k])}</textarea></label>`).join('')}
         </fieldset>
-        <div class="row"><button class="btn primary" type="submit">Guardar configuración</button>
-        <button class="btn danger" type="button" data-action="reset">Restablecer base de datos inicial</button></div>
+        <div class="row">
+          <button class="btn primary" type="submit">Guardar configuración</button>
+          <div class="actions" style="margin:0">
+            <button class="btn prod-clean-btn" type="button" data-action="modal-produccion">🧹 Empezar en Limpio (Producción)</button>
+            <button class="btn danger" type="button" data-action="reset">Restablecer base de datos inicial</button>
+          </div>
+        </div>
       </form>`;
     } else {
       const ev = [];
@@ -1902,13 +2250,20 @@
       ev.sort((a, b) => b.ts.localeCompare(a.ts));
       body = `<div class="panel"><h3>Bitácora global (${ev.length} eventos, solo lectura)</h3>${timeline(ev.slice(0, 300), true)}</div>`;
     }
-    return nav + body;
+    return cmdBar + nav + body;
   }
 
   function timeline(items, conObjeto) {
-    return `<ol class="timeline">${items.map((x) => `<li><time>${fecha(x.ts)}</time>
-      <div><b>${h(x.accion)}</b>${conObjeto ? ` · <a href="#" ${x.pid ? `data-action="ver" data-id="${x.pid}"` : ''}>${h(x.obj)}</a>` : ''}
-      <small>👤 ${h(x.usuario)} (${h(C.ROLES[x.rol] || x.rol)})</small>${x.detalle ? `<p>${h(x.detalle)}</p>` : ''}</div></li>`).join('')}</ol>`;
+    return `<ol class="timeline">${items.map((x) => {
+      const objHtml = conObjeto
+        ? (x.pid
+          ? ` · <button type="button" class="link" data-action="ver" data-id="${h(x.pid)}">${h(x.obj)}</button>`
+          : ` · <span>${h(x.obj)}</span>`)
+        : '';
+      return `<li><time>${fecha(x.ts)}</time>
+      <div><b>${h(x.accion)}</b>${objHtml}
+      <small>👤 ${h(x.usuario)} (${h(C.ROLES[x.rol] || x.rol)})</small>${x.detalle ? `<p>${h(x.detalle)}</p>` : ''}</div></li>`;
+    }).join('')}</ol>`;
   }
 
   // ---------- modals & Slide-Over Detail Drawer ----------
@@ -2072,6 +2427,41 @@
             </div>` : '';
           }).join('')}
         </div>`;
+    } else if (m.type === 'produccion-limpia') {
+      if (u.rol !== 'admin') { ui.modal = null; return ''; }
+      const isDemo = ui.demo.active;
+      inner = `<h2>🧹 Empezar en Limpio para Producción</h2>
+        <p class="hint">${isDemo
+          ? '🧪 <b>Estás en Modo Demostración (Sandbox):</b> si confirmas aquí, solo se limpiará la memoria del entorno de prueba (tu base de datos real no se toca).'
+          : 'Prepara AlfaTrack en cero para operación real eliminando todos los prospectos y alertas de prueba sin perder tus usuarios ni sucursales.'}</p>
+        <div class="prod-clean-grid">
+          <div class="prod-box wipe">
+            <h4>🧹 Se limpiará a cero (0)</h4>
+            <ul>
+              <li>Prospectos actuales: <b>${S.prospectos.length} → 0</b></li>
+              <li>Notificaciones: <b>${S.notificaciones.length} → 0</b></li>
+              <li>Bitácora de pruebas: <b>${S.auditoria.length} → Inicio limpio</b></li>
+            </ul>
+          </div>
+          <div class="prod-box keep">
+            <h4>🔒 Se conserva intacto (100%)</h4>
+            <ul>
+              <li>Colaboradores y contraseñas: <b>${S.usuarios.length} usuarios</b></li>
+              <li>Sucursales y correos: <b>${(S.config.sucursales || []).length} sucursales</b></li>
+              <li>Catálogos, tipos de crédito y plantillas</li>
+            </ul>
+          </div>
+        </div>
+        <div class="prod-safety-note">
+          <span>🛡️ <b>Respaldo automático:</b> se guardará un Punto de Restauración antes de limpiar.</span>
+          <button type="button" class="btn sm ghost" data-action="db-download-json">⬇️ Descargar .JSON ahora</button>
+        </div>
+        <form class="form" data-form="produccion-limpia">
+          <label>Escribe <code>PRODUCCION</code> para confirmar el inicio en limpio *
+            <input name="confirmacion" data-input="prod-confirm" autocomplete="off" placeholder="Escribe PRODUCCION" required>
+          </label>
+          <button class="btn primary block" id="btn-confirm-prod" type="submit" disabled>🚀 Confirmar e Iniciar en Limpio</button>
+        </form>`;
     }
     return `<div class="modal-bg ${isDrawer ? 'drawer-bg' : ''}" data-action="cerrar-modal"><div class="modal ${isDrawer ? 'drawer' : ''}" role="dialog" aria-modal="true" data-stop>
       <button class="x" data-action="cerrar-modal" aria-label="Cerrar">×</button>${inner}</div></div>`;
@@ -2159,12 +2549,55 @@
       </nav>`;
   }
 
+  function renderDemoDock(u) {
+    const holder = $('#demo-dock');
+    if (!holder) return;
+    if (!ui.demo.active || !u) {
+      holder.innerHTML = '';
+      return;
+    }
+    const roleSpecs = [
+      ['admin', '👑 Admin'],
+      ['supervisor', '👁️ Supervisor'],
+      ['callcenter', '📞 Call Center'],
+      ['gerente', '🏢 Gerente'],
+      ['promotor', '🏃 Promotor'],
+      ['gestor', '📋 Oficial / Gestor'],
+    ];
+    const activeUsers = (S.usuarios || []).filter((x) => x.activo);
+    holder.innerHTML = `<section class="demo-dock-wrap" role="region" aria-label="Entorno de Demostración y Pruebas">
+      <div class="demo-dock-inner">
+        <div class="demo-dock-top">
+          <div class="demo-status">
+            <span class="demo-tag"><i class="demo-pulse"></i> ENTORNO DEV · DEMOSTRACIÓN</span>
+            <span class="demo-shield">🛡️ BD Real Protegida · 0 cambios en producción (${ui.demo.opsCount} prueba${ui.demo.opsCount === 1 ? '' : 's'} en memoria)</span>
+          </div>
+          <div class="demo-controls">
+            <button type="button" class="demo-btn sim" data-action="demo-simular" title="Inyecta un caso realista en vivo para probar alertas y flujo">⚡ Simular Caso en Vivo</button>
+            <button type="button" class="demo-btn" data-action="demo-reset" title="Restaura los datos iniciales del entorno de prueba">🔄 Reiniciar Demo</button>
+            <button type="button" class="demo-btn exit" data-action="demo-exit" title="Cierra el entorno de prueba y vuelve a la base de datos real">⏹️ Salir a Producción</button>
+          </div>
+        </div>
+        <div class="demo-roles-row">
+          <span class="demo-roles-lbl">Probar instancia como:</span>
+          <div class="demo-role-pills" role="group" aria-label="Cambiar rol en modo demostración">
+            ${roleSpecs.map(([rk, lbl]) => `<button type="button" class="demo-role-pill ${u.rol === rk ? 'on' : ''}" data-action="demo-role" data-val="${rk}">${lbl}</button>`).join('')}
+          </div>
+          <select class="demo-user-select" data-change="demo-user" aria-label="Elegir colaborador específico en modo demo">
+            ${activeUsers.map((x) => `<option value="${h(x.id)}" ${x.id === u.id ? 'selected' : ''}>${h(C.ROLES[x.rol])} — ${h(x.nombre)} (${h(x.sucursal)})</option>`).join('')}
+          </select>
+        </div>
+      </div>
+    </section>`;
+  }
+
   // ---------- render ----------
   function render() {
     const u = ui.autenticado ? me() : null;
     if (ui.autenticado && !u) {
       // Waiting for initial /api/state or invalid cached user
       $('#topbar').innerHTML = `<div class="brand"><img src="icon.svg" alt="" width="30" height="30"><div><b>AlfaTrack</b></div></div>`;
+      renderDemoDock(null);
       $('#app').innerHTML = vistaLogin();
       renderMobileNav(null);
       $('#modal').innerHTML = '';
@@ -2173,29 +2606,31 @@
     const mis = u ? (S.notificaciones || []).filter((n) => n.userId === u.id).sort((a, b) => b.ts.localeCompare(a.ts)) : [];
     const sinLeer = mis.filter((n) => !n.leida).length;
     const muted = SND.isMuted();
+    const showDevBtn = Boolean(u && (u.rol === 'admin' || ui.demo.active));
 
     $('#topbar').innerHTML = `
       <div class="brand">
         <img src="icon.svg" alt="" width="30" height="30">
         <div>
-          <b>AlfaTrack <span class="cloud-dot" title="${ui.db.tursoConnected ? 'Conectado a Turso Cloud SQLite' : 'Modo Local'}">${ui.db.tursoConnected ? '🟢' : '🟡'}</span></b>
-          <small>Control y Seguimiento · AlfaCredit S.A.</small>
+          <b>AlfaTrack <span class="cloud-dot" title="${ui.demo.active ? 'Entorno DEV / Sandbox Aislado' : (ui.db.tursoConnected ? 'Conectado a Turso Cloud SQLite' : 'Modo Local')}">${ui.demo.active ? '🧪' : (ui.db.tursoConnected ? '🟢' : '🟡')}</span></b>
+          <small>${ui.demo.active ? 'Entorno de Demostración · BD Real Protegida' : 'Control y Seguimiento · AlfaCredit S.A.'}</small>
         </div>
       </div>
       ${u ? `
         <div class="top-session">
-          <span class="badge b-green">${h(C.ROLES[u.rol])}</span>
+          <span class="badge ${ui.demo.active ? 'b-amber' : 'b-green'}">${h(C.ROLES[u.rol])}</span>
           <b>${h(u.nombre)}</b>
           <small>(${h(u.sucursal)})</small>
         </div>
       ` : ''}
       <div class="top-actions">
+        ${showDevBtn ? `<button type="button" class="btn sm top-dev-btn ${ui.demo.active ? 'is-on' : ''}" data-action="${ui.demo.active ? 'demo-exit' : 'demo-toggle'}" title="${ui.demo.active ? 'Salir del Modo Demostración y regresar a Producción Real' : 'Abrir Entorno DEV / Demostración sin afectar la base de datos actual'}">🧪 ${ui.demo.active ? 'DEMO ON' : 'DEV'}</button>` : ''}
         <button class="icon-btn" data-action="toggle-theme" title="${ui.theme === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}" aria-label="Cambiar tema">${ui.theme === 'dark' ? '☀️' : '🌙'}</button>
         ${u ? `
           <button class="icon-btn" data-action="toggle-sound" title="${muted ? 'Activar sonidos' : 'Silenciar sonidos'}" aria-label="Alternar sonido">${muted ? '🔇' : '🔊'}</button>
           <button class="icon-btn" data-action="sound-prefs" title="Probar sonidos por rol" aria-label="Preferencias de sonido">🎵</button>
           <button class="btn sm ghost top-btn" data-action="mi-clave" title="Cambiar mi contraseña">🔑<span class="lbl"> Clave</span></button>
-          <button class="btn sm ghost top-btn" data-action="logout" title="Cerrar sesión (${h(u.username)})">🚪<span class="lbl"> Salir</span></button>
+          <button class="btn sm ghost top-btn" data-action="logout" title="${ui.demo.active ? 'Salir del Modo Demo' : `Cerrar sesión (${h(u.username)})`}">${ui.demo.active ? '⏹️' : '🚪'}<span class="lbl"> ${ui.demo.active ? 'Fin Demo' : 'Salir'}</span></button>
           <div class="bell-wrap">
             <button class="bell" data-action="bell" aria-label="Notificaciones (${sinLeer} sin leer)" aria-expanded="${ui.bell}">🔔${sinLeer ? `<span class="count">${sinLeer > 99 ? '99+' : sinLeer}</span>` : ''}</button>
             ${ui.bell ? `<div class="bell-panel"><div class="row"><b>Notificaciones</b>${sinLeer ? '<button class="link" data-action="leer-todas">Marcar todas leídas</button>' : ''}</div>
@@ -2204,13 +2639,15 @@
         ` : ''}
       </div>`;
 
+    renderDemoDock(u);
+
     if (!u) {
       $('#app').innerHTML = vistaLogin();
     } else {
       const vistas = { promotor: vistaPromotor, callcenter: vistaCallCenter, gerente: vistaGerente, gestor: vistaGestor, supervisor: vistaSupervisor, admin: vistaAdmin };
       $('#app').innerHTML = `<div class="who">
-        <span>${h(C.ROLES[u.rol])} · <b>${h(u.nombre)}</b> (<code>${h(u.username)}</code>) · ${h(u.sucursal)}</span>
-        <small>${ui.db.tursoConnected ? '☁️ Turso Cloud' : '💾 Local'}${ui.db.lastSync ? ' · ' + ui.db.lastSync : ''}</small>
+        <span>${ui.demo.active ? '🧪 <b>SANDBOX</b> · ' : ''}${h(C.ROLES[u.rol])} · <b>${h(u.nombre)}</b> (<code>${h(u.username)}</code>) · ${h(u.sucursal)}</span>
+        <small>${ui.demo.active ? '🛡️ Memoria aislada (BD real intacta)' : (ui.db.tursoConnected ? '☁️ Turso Cloud' : '💾 Local')}${ui.db.lastSync && !ui.demo.active ? ' · ' + ui.db.lastSync : ''}</small>
       </div>` + vistas[u.rol](u);
     }
     renderMobileNav(u);
@@ -2276,19 +2713,21 @@
   async function runDuplicateCheck(form) {
     if (!form) return;
     const telRaw = form.telefono ? form.telefono.value : '';
+    const telSecRaw = form.telefonoSecundario ? form.telefonoSecundario.value : '';
     const cedRaw = form.cedula ? form.cedula.value : '';
     const telOk = C.validarTelefono(telRaw) ? telRaw : '';
+    const telSecOk = C.validarTelefono(telSecRaw) ? telSecRaw : '';
     const cedOk = C.normCedula(cedRaw).length === 14 ? cedRaw : '';
-    if (!telOk && !cedOk) {
+    if (!telOk && !telSecOk && !cedOk) {
       setFormDupState(form, '');
       return;
     }
-    const localDup = C.buscarDuplicado(S, telOk, cedOk);
+    const localDup = C.buscarDuplicado(S, telOk, cedOk, undefined, telSecOk);
     if (localDup) {
       setFormDupState(form, C.mensajeDuplicado(localDup));
       return;
     }
-    if (!isHttp() || !ui.token) {
+    if (ui.demo.active || !isHttp() || !ui.token) {
       setFormDupState(form, '');
       return;
     }
@@ -2296,9 +2735,10 @@
     try {
       const qs = new URLSearchParams();
       if (telOk) qs.set('telefono', telOk);
+      if (telSecOk) qs.set('telefonoSecundario', telSecOk);
       if (cedOk) qs.set('cedula', cedOk);
       const { res, data } = await apiFetch('/api/check-dup?' + qs.toString(), { method: 'GET', timeoutMs: 6000 });
-      if (seq !== dupCheckSeq) return;
+      if (ui.demo.active || seq !== dupCheckSeq) return;
       if (res.ok && data && data.ok && data.duplicate) {
         setFormDupState(form, data.duplicate.mensaje);
       } else {
@@ -2321,6 +2761,40 @@
     const { action, id } = el.dataset;
     const u = me();
     switch (action) {
+      case 'demo-toggle':
+        enterDemoMode();
+        break;
+      case 'demo-exit':
+        exitDemoMode(false);
+        break;
+      case 'demo-reset':
+        if (ui.demo.active) {
+          S = C.seedDemo(realSnapshot ? realSnapshot.S : S);
+          ui.demo.opsCount = 0;
+          ui.demo.sheetSeq = 320;
+          ui.demo.simSeq = 0;
+          ensureValidDemoUser();
+          ui.db.stats = buildDemoDbStats();
+          ui.db.tableData = null;
+          ui.db.sqlResult = null;
+          ui.ccSyncStatus = buildDemoCcStatus();
+          snapshotKnown(S);
+          saveLocal();
+          SND.play('admin_ok');
+          render();
+          toast('🔄 Datos del Entorno Demo restaurados (BD real intacta).', 'ok');
+        }
+        break;
+      case 'demo-simular':
+        simularCasoEnVivoDemo();
+        break;
+      case 'demo-role':
+        switchDemoRole(el.dataset.val);
+        break;
+      case 'modal-produccion':
+        ui.modal = { type: 'produccion-limpia' };
+        render();
+        break;
       case 'toggle-theme':
         applyTheme(ui.theme === 'dark' ? 'light' : 'dark');
         render();
@@ -2438,7 +2912,13 @@
           await mutate(
             'reintentarSyncSheet',
             { id },
-            () => ({ ok: false, error: 'La sincronización con Google Sheets requiere conexión al servidor.' }),
+            () => {
+              if (ui.demo.active) {
+                const p = pro(id);
+                return p ? { ok: true, prospecto: p } : { ok: false, error: 'Prospecto no encontrado.' };
+              }
+              return { ok: false, error: 'La sincronización con Google Sheets requiere conexión al servidor.' };
+            },
             (res) => {
               const ss = res && res.sheetSync;
               if (ss && ss.ok) return `✅ Sincronizado con Google Sheets (fila #${ss.sheetRow}).`;
@@ -2562,11 +3042,35 @@
         const cl = ui.csv.clasif;
         if (!cl) break;
         const cur = ui.csv.tab || 'validos';
-        const rows = (cl[cur] || []).map((r) => [r.fila || '', r.nombre || r.clientes || '', r.telefonoOriginal || r.telefono || '', r.telefono || r.repeticiones || '', r.promotorNombre || '', r.sucursal || '', r.monto || r.motivoDuplicado || '']);
-        downloadCSV(`Reporte_CSV_${cur.toUpperCase()}.csv`, ['Fila', 'Cliente', 'Teléfono Original', 'Teléfono / Repeticiones', 'Promotor', 'Sucursal', 'Valor / Observación'], rows);
+        if (cur === 'repetidosTelefono') {
+          const rows = (cl.repetidosTelefono || []).map((r) => [telFmt(r.telefono), r.repeticiones, r.clientes || '']);
+          downloadCSV('Reporte_CSV_TELEFONOS_REPETIDOS.csv', ['Teléfono Válido', 'Repeticiones', 'Clientes Asociados'], rows);
+        } else if (cur === 'repetidosCliente') {
+          const rows = (cl.repetidosCliente || []).map((r) => [r.nombre || '', r.repeticiones, r.telefonos || '']);
+          downloadCSV('Reporte_CSV_CLIENTES_REPETIDOS.csv', ['Nombre del Cliente', 'Repeticiones', 'Teléfonos Asociados'], rows);
+        } else {
+          const rows = (cl[cur] || []).map((r) => [
+            r.fila || '',
+            r.nombre || '',
+            r.telefonoOriginal || '',
+            r.telefono ? telFmt(r.telefono) + (r.telefonoSecundario ? ' / ' + telFmt(r.telefonoSecundario) : '') : '',
+            r.promotorNombre || '',
+            r.sucursal || '',
+            r.motivoDuplicado ? (r.monto ? `${r.monto} — ${r.motivoDuplicado}` : r.motivoDuplicado) : (r.monto || r.valorOriginal || ''),
+          ]);
+          downloadCSV(`Reporte_CSV_${cur.toUpperCase()}.csv`, ['Fila', 'Cliente', 'Teléfono Original', 'Teléfono Limpio', 'Promotor', 'Sucursal', 'Valor / Observación'], rows);
+        }
+        toast(`Pestaña CSV (${cur}) exportada correctamente.`, 'ok');
         break;
       }
       case 'db-sync-now': {
+        if (ui.demo.active) {
+          ui.db.stats = buildDemoDbStats();
+          SND.play('admin_ok');
+          render();
+          toast('🧪 Sandbox DEV verificado en memoria (sin conexión a Turso para proteger producción).', 'ok');
+          break;
+        }
         toast('Sincronizando con Turso Cloud SQLite…', 'info');
         const okSync = await pullFromCloud(true, false);
         if (okSync) {
@@ -2591,18 +3095,39 @@
         render();
         break;
       case 'db-download-json':
-        downloadJSON(`Respaldo_AlfaTrack_${new Date().toISOString().slice(0, 10)}.json`, S);
+        downloadJSON(`${ui.demo.active ? 'Respaldo_SandboxDemo' : 'Respaldo_AlfaTrack'}_${new Date().toISOString().slice(0, 10)}.json`, S);
         SND.play('admin_ok');
         toast('Respaldo completo JSON descargado.', 'ok');
         break;
       case 'db-restore-backup': {
         if (!confirm('¿Restaurar la base de datos a este punto de respaldo?')) break;
+        if (ui.demo.active) {
+          const found = ui.demo.backups.find((b) => b.id === id);
+          if (found && found.payload_json) {
+            S = JSON.parse(found.payload_json);
+            ensureValidDemoUser();
+            ui.demo.opsCount++;
+            ui.db.stats = buildDemoDbStats();
+            saveLocal();
+            snapshotKnown(S);
+            SND.play('admin_ok');
+            toast('Instantánea restaurada en el Entorno Demo.', 'ok');
+            render();
+          } else {
+            toast('Respaldo demo no encontrado.', 'error');
+          }
+          break;
+        }
         try {
           const { res, data } = await apiFetch('/api/db/backup', {
             method: 'POST',
             body: JSON.stringify({ action: 'restore', backupId: id }),
           });
           if (res.ok && data.ok && data.state) {
+            if (data.token) {
+              ui.token = data.token;
+              try { localStorage.setItem(TKEY, data.token); } catch {}
+            }
             S = C.upgradeState(data.state, { scoped: Boolean(data.state._scoped) });
             saveLocal();
             snapshotKnown(S);
@@ -2638,8 +3163,8 @@
         render();
         break;
       case 'reset':
-        if (confirm('Esto restablece la base de datos inicial. ¿Continuar?')) {
-          await mutate('reset', {}, () => { S = C.seed(); return { ok: true }; }, 'Base de datos restablecida.', {
+        if (confirm(ui.demo.active ? '¿Restablecer los datos iniciales del Entorno Demo?' : 'Esto restablece la base de datos inicial con datos semilla. ¿Continuar?')) {
+          await mutate('reset', {}, () => { S = ui.demo.active ? C.seedDemo(realSnapshot ? realSnapshot.S : S) : C.seed(); ensureValidDemoUser(); return { ok: true }; }, ui.demo.active ? 'Entorno Demo restablecido.' : 'Base de datos restablecida.', {
             onSuccess: () => { ui.modal = null; },
           });
         }
@@ -2689,6 +3214,7 @@
       }
       render();
     }
+    else if (t.dataset.change === 'demo-user') { switchDemoRole(null, t.value); }
     else if (t.dataset.change === 'metrica-sucursal') { ui.sucursalMetrica = t.value || ''; render(); }
     else if (t.dataset.change === 'user-role') { ui.userRoleFilter = t.value; render(); }
     else if (t.dataset.change === 'user-branch') { ui.userBranchFilter = t.value; render(); }
@@ -2719,12 +3245,29 @@
             SND.play('admin_warn');
             return;
           }
+          if (ui.demo.active) {
+            S = C.upgradeState(st);
+            S._demo = true;
+            ensureValidDemoUser();
+            ui.demo.opsCount++;
+            ui.db.stats = buildDemoDbStats();
+            saveLocal();
+            snapshotKnown(S);
+            SND.play('admin_ok');
+            toast('JSON importado en el Entorno Demo (BD real protegida).', 'ok');
+            render();
+            return;
+          }
           if (isHttp()) {
             const { res, data } = await apiFetch('/api/db/backup', {
               method: 'POST',
               body: JSON.stringify({ action: 'import', state: st }),
             });
             if (res.ok && data.ok && data.state) {
+              if (data.token) {
+                ui.token = data.token;
+                try { localStorage.setItem(TKEY, data.token); } catch {}
+              }
               S = C.upgradeState(data.state, { scoped: Boolean(data.state._scoped) });
               saveLocal();
               snapshotKnown(S);
@@ -2748,6 +3291,7 @@
         }
       };
       reader.readAsText(t.files[0], 'UTF-8');
+      t.value = '';
     }
   });
 
@@ -2770,6 +3314,11 @@
     }
     if (t.dataset.input === 'csv-text') {
       ui.csv.rawText = t.value;
+      return;
+    }
+    if (t.dataset.input === 'prod-confirm') {
+      const btn = $('#btn-confirm-prod');
+      if (btn) btn.disabled = C.sinAcentos(t.value).trim().toUpperCase() !== 'PRODUCCION';
       return;
     }
 
@@ -3016,9 +3565,56 @@
       return;
     }
 
+    if (kind === 'produccion-limpia') {
+      if (C.sinAcentos(d.confirmacion || '').trim().toUpperCase() !== 'PRODUCCION') {
+        toast('Escribe PRODUCCION para confirmar.', 'error');
+        SND.play('admin_warn');
+        return;
+      }
+      setFormBusy(f, true, 'Limpiando para Producción…');
+      const r = await mutate(
+        'limpiarProduccion',
+        { confirmacion: d.confirmacion },
+        () => {
+          if (ui.demo.active) {
+            ui.demo.backups.unshift({
+              id: 'demo-bk-' + Date.now().toString(36),
+              nombre: 'Auto-respaldo Demo previo a inicio limpio',
+              creado: new Date().toISOString(),
+              autor: u ? u.nombre : 'Admin',
+              resumen: `${S.usuarios.length} usuarios · ${S.prospectos.length} prospectos demo`,
+              payload_json: JSON.stringify(S),
+            });
+          }
+          return C.limpiarParaProduccion(S, u);
+        },
+        () => ui.demo.active
+          ? '🧪 Prueba completada en Sandbox: 0 prospectos (tu BD real sigue intacta).'
+          : '✅ Sistema puesto en limpio para Producción (0 prospectos · respaldo automático creado).',
+        {
+          soundCue: 'admin_ok',
+          onSuccess: () => {
+            ui.modal = null;
+            ui.db.tableData = null;
+            ui.db.sqlResult = null;
+            ui.csv = { filas: [], clasif: null, tab: 'validos', rawText: '' };
+            fetchDbStats();
+          },
+        }
+      );
+      if (!r.ok) setFormBusy(f, false);
+      return;
+    }
+
     if (kind === 'db-sql') {
       ui.db.sql = d.sql;
       setFormBusy(f, true, 'Ejecutando…');
+      if (ui.demo.active) {
+        ui.db.sqlResult = runDemoSafeSQL(d.sql);
+        SND.play(ui.db.sqlResult.ok ? 'admin_ok' : 'admin_warn');
+        render();
+        return;
+      }
       if (isHttp()) {
         try {
           const { res, data } = await apiFetch('/api/db/query', {
@@ -3046,6 +3642,23 @@
 
     if (kind === 'db-backup-create') {
       setFormBusy(f, true, 'Creando…');
+      if (ui.demo.active) {
+        const bk = {
+          id: 'demo-bk-' + Date.now().toString(36),
+          nombre: String(d.nombre || '').trim() || 'Respaldo Demo',
+          creado: new Date().toISOString(),
+          autor: u ? u.nombre : 'Admin Demo',
+          resumen: `${S.usuarios.length} usuarios · ${S.prospectos.length} prospectos demo`,
+          payload_json: JSON.stringify(S),
+        };
+        ui.demo.backups.unshift(bk);
+        ui.demo.opsCount++;
+        ui.db.stats = buildDemoDbStats();
+        SND.play('admin_ok');
+        toast(`Instantánea "${bk.nombre}" guardada en Entorno Demo.`, 'ok');
+        render();
+        return;
+      }
       try {
         const { res, data } = await apiFetch('/api/db/backup', {
           method: 'POST',
@@ -3087,6 +3700,7 @@
 
   // Cross-tab instant sync
   window.addEventListener('storage', (e) => {
+    if (ui.demo.active) return;
     if (e.key !== KEY || !e.newValue || !ui.autenticado) return;
     try {
       const parsed = JSON.parse(e.newValue);
@@ -3119,7 +3733,7 @@
   });
 
   if ('serviceWorker' in navigator && isHttp()) {
-    navigator.serviceWorker.register('sw.js?v=13', { updateViaCache: 'none' }).then((reg) => { try { reg.update(); } catch {} }).catch(() => {});
+    navigator.serviceWorker.register('sw.js?v=14', { updateViaCache: 'none' }).then((reg) => { try { reg.update(); } catch {} }).catch(() => {});
   }
 
   render();

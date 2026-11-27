@@ -922,6 +922,109 @@ test('branch filtering in metricas() and bottleneck detection in analizarSucursa
   }
 });
 
+test('audit fixes: secondary phone duplicate protection, CSV thousands/negative/cédula edge cases', () => {
+  const s = fresh();
+  const pro1 = U(s, 'u-pro-mga-lester');
+  const pro2 = U(s, 'u-pro-mas-fanny');
+
+  // 1. Registering with identical primary and secondary phone deduplicates secondary phone cleanly
+  const rSame = C.crearProspecto(s, pro1, datos({
+    nombre: 'Cliente Tel Doble',
+    telefono: '8910-2030',
+    telefonoSecundario: '89102030',
+  }));
+  assert.ok(rSame.ok, rSame.error);
+  assert.strictEqual(rSame.prospecto.telefonoSecundario, '');
+
+  // 2. Registering with a secondary phone blocks another promoter from registering that secondary phone as primary or secondary
+  const rWithSec = C.crearProspecto(s, pro1, datos({
+    nombre: 'Cliente Con Secundario',
+    telefono: '8910-3040',
+    telefonoSecundario: '7710-4050',
+  }));
+  assert.ok(rWithSec.ok, rWithSec.error);
+
+  const dupPrimaryVsSec = C.crearProspecto(s, pro2, datos({
+    nombre: 'Intento Robo Comisión 1',
+    telefono: '7710-4050',
+  }));
+  assert.ok(!dupPrimaryVsSec.ok, 'secondary phone must block new primary registration');
+  assert.match(dupPrimaryVsSec.error, /Lester Antonio De La Rocha Rivera/);
+
+  const dupSecVsPrimary = C.crearProspecto(s, pro2, datos({
+    nombre: 'Intento Robo Comisión 2',
+    telefono: '8910-9999',
+    telefonoSecundario: '8910-3040',
+  }));
+  assert.ok(!dupSecVsPrimary.ok, 'existing primary phone must block new secondary registration');
+
+  // 3. CSV classifier parses Latin American dot thousands ("15.000" -> 15000), rejects negative montos ("-500" -> 0), and catches invalid/duplicate cédulas
+  const cl = C.clasificarFilasCSV(s, [
+    { Cliente: 'María Miles Punto', Telefono: '86112233', Promotor: 'Fanny Ramírez', VALOR: '15.000', Cedula: '401-101090-0001A' },
+    { Cliente: 'Pedro Misma Cedula', Telefono: '86112244', Promotor: 'Fanny Ramírez', VALOR: '-500', Cedula: '401-101090-0001A' },
+    { Cliente: 'Luis Cedula Corta', Telefono: '86112255', Promotor: 'Fanny Ramírez', VALOR: '12,500', Cedula: '12345' },
+  ], { recuperarEspeciales: true });
+
+  assert.strictEqual(cl.validos.length, 1);
+  assert.strictEqual(cl.validos[0].nombre, 'María Miles Punto');
+  assert.strictEqual(cl.validos[0].monto, 15000);
+  assert.strictEqual(cl.duplicadosDB.length, 1, 'duplicate cédula inside same CSV flagged in duplicadosDB');
+  assert.strictEqual(cl.duplicadosDB[0].monto, 0, 'negative CSV monto sanitized to 0');
+});
+
+test('limpiarParaProduccion & seedDemo: clean start preserves real staff/passwords/config and demo sandbox never mutates real state', () => {
+  const s = fresh();
+  const admin = U(s, 'u-admin');
+  const sup = U(s, 'u-sup-yesser');
+  const pro = U(s, 'u-pro-mga-lester');
+
+  // Customize a password, add a custom user, and customize a branch config before cleaning for production
+  assert.ok(C.cambiarPassword(s, pro, pro.id, 'lester123', 'miClaveProd2026').ok);
+  assert.ok(C.guardarUsuario(s, admin, { nombre: 'Promotora Nueva Producción', rol: 'promotor', sucursal: 'Estelí', username: 'nueva.prod', password: 'prod999' }).ok);
+  const cfgCustom = JSON.parse(JSON.stringify(s.config));
+  cfgCustom.estados.nuevo = 'En Cola Oficial';
+  assert.ok(C.guardarConfig(s, admin, cfgCustom).ok);
+
+  const usersBefore = s.usuarios.length;
+  const prosBefore = s.prospectos.length;
+  assert.ok(prosBefore >= 8);
+
+  // Non-admin roles strictly rejected
+  assert.ok(!C.limpiarParaProduccion(s, sup).ok);
+  assert.ok(!C.limpiarParaProduccion(s, pro).ok);
+  assert.strictEqual(s.prospectos.length, prosBefore);
+
+  // Admin cleans for production
+  const cleanRes = C.limpiarParaProduccion(s, admin);
+  assert.ok(cleanRes.ok, cleanRes.error);
+  assert.strictEqual(cleanRes.prospectosEliminados, prosBefore);
+  assert.strictEqual(s.prospectos.length, 0, '0 prospects after clean start');
+  assert.strictEqual(s.notificaciones.length, 0, '0 notifications after clean start');
+  assert.strictEqual(s.usuarios.length, usersBefore, 'all real & custom collaborators preserved');
+  assert.strictEqual(s.config.estados.nuevo, 'En Cola Oficial', 'custom config preserved');
+  assert.ok(C.autenticar(s, 'lester.rocha', 'miClaveProd2026').ok, 'custom user password preserved');
+  assert.ok(C.autenticar(s, 'nueva.prod', 'prod999').ok, 'newly added user preserved');
+  assert.ok(s.auditoria.some((a) => /Producción iniciada en limpio/i.test(a.accion)), 'clean start recorded in audit');
+
+  // upgradeState on a clean 0-prospect production state MUST keep 0 prospects (never re-seed fake leads)
+  const afterUpgrade = C.upgradeState(JSON.parse(JSON.stringify(s)));
+  assert.strictEqual(afterUpgrade.prospectos.length, 0, 'upgradeState must not re-inject seed prospects into clean production DB');
+
+  // seedDemo builds a rich isolated sandbox from clean production state WITHOUT mutating s
+  const demo = C.seedDemo(s);
+  assert.strictEqual(demo._demo, true);
+  assert.strictEqual(s.prospectos.length, 0, 'real clean state remains 100% untouched at 0 prospects');
+  assert.ok(demo.prospectos.length >= 15, 'demo sandbox has rich realistic portfolio');
+  C.ESTADOS.forEach((st) => assert.ok(demo.prospectos.some((p) => p.estado === st), `demo covers state ${st}`));
+  assert.ok(demo.prospectos.some((p) => C.esCallCenterDirecto(p)), 'demo includes Call Center Directo cases');
+
+  // Mutating demo state never affects real state
+  const demoPro = demo.usuarios.find((u) => u.rol === 'promotor' && u.activo);
+  assert.ok(C.crearProspecto(demo, demoPro, datos({ nombre: 'Solo En Demo', telefono: '8199-8877' })).ok);
+  assert.strictEqual(s.prospectos.length, 0, 'real state still has 0 prospects');
+});
+
+
 
 
 
